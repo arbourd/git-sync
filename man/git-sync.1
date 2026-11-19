@@ -18,6 +18,8 @@ Branches without a configured remote match by name on the main remote.
 Fetches prune stale refs and skip tags unless a fetch mapping includes them.
 If the main fetch fails, sync stops.
 For other remotes, sync warns and skips their branches.
+.PP
+Requires Git 2.43 or newer.
 .SH BRANCHES
 .TP
 .B Behind its upstream
@@ -70,10 +72,19 @@ The last autostash flag wins. Without either flag, sync uses
 Delete branches whose upstream is gone and whose changes are in the main
 remote's default branch.
 Supports merge commits, fast-forwards, rebases, and squash merges.
-Warns and keeps branches it cannot verify.
+Sync warns and keeps a branch if it cannot establish that the changes are present.
+.IP
+Deletion is forced and takes effect immediately. There is no dry run.
+To restore a branch, use
+.B git branch
+.I name sha
+with the
+.B was
+commit from the output.
 .IP
 Sync keeps branches checked out in other worktrees.
 To prune the current branch, sync first switches to the local default branch.
+If another worktree holds the default branch, sync keeps the current branch.
 If the switch fails, sync stops.
 .TP
 .BR \-h ", " \-\-help
