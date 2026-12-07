@@ -29,9 +29,11 @@ Run `git sync` only in disposable test repositories; it fetches and changes bran
 ## Hard constraints
 
 - **Git operations:** use `internal/gitw` for non-test git operations. Its `executor` is the path for calls that need stdin, extra environment, or stdout-only output.
+  - Show the equivalent Git command above each call in `internal/gitw/gitw.go`, including flags, environment overrides, and argument placeholders.
+- **Git parity:** Reproduce lock, hook, or autostash failures with plain Git first. Preserve Git's recovery behavior and surface any output git-sync hides.
 - **Fetch:** retain `--no-tags --no-prune-tags`; force-moved tags can make `fetch.pruneTags` fail and abort sync. Read commit `c67dd55` before changing fetch behavior.
 - **Worktrees:**
-  - For a branch checked out in a worktree, use `gitw.FastForwardIn` there so its index stays current. Fast-forward only when `gitw.IsClean`; otherwise warn and continue. A branch held by multiple worktrees stays unchanged with a warning.
+  - Use `gitw.FastForwardIn` in the worktree holding the branch to keep its index current. Skip branches held by multiple worktrees or worktrees where `gitw.InProgress` is true. Require `gitw.IsClean` unless autostash is enabled for the current worktree. Warn and continue on skips. Print Git's merge output under the branch's "Updated" line.
   - `worktree list -z` requires git 2.36+. Keep that requirement in the README and man page.
   - When `prune()` switches the current branch, update `s.worktrees` too.
 - **Prune:**
