@@ -1,12 +1,12 @@
 package main
 
 import (
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"slices"
 	"strings"
 	"testing"
 
@@ -15,9 +15,11 @@ import (
 
 var ansi = regexp.MustCompile(`\x1b\[[0-9;]*m`)
 
+var withPrune = options{prune: true}
+
 // runSync calls sync() from the current directory and returns its error along
 // with everything it printed to stdout, ANSI colors stripped.
-func runSync(t *testing.T, prune bool) (string, error) {
+func runSync(t *testing.T, opts options) (string, error) {
 	t.Helper()
 
 	r, w, err := os.Pipe()
@@ -36,11 +38,27 @@ func runSync(t *testing.T, prune bool) (string, error) {
 		done <- string(b)
 	}()
 
-	syncErr := sync(prune)
+	syncErr := sync(opts)
 	if err := w.Close(); err != nil {
 		t.Fatalf("close pipe: %v", err)
 	}
 	return ansi.ReplaceAllString(<-done, ""), syncErr
+}
+
+func mustSync(t *testing.T, opts options) string {
+	t.Helper()
+	out, err := runSync(t, opts)
+	if err != nil {
+		t.Fatalf("sync() error: %v\noutput: %s", err, out)
+	}
+	return out
+}
+
+// newRepos returns a clone to sync and a peer to push upstream changes.
+func newRepos(t *testing.T) (local, peer *gittest.Repo) {
+	t.Helper()
+	remote := gittest.NewBare(t)
+	return remote.Clone(t), remote.Clone(t)
 }
 
 func writeFile(t *testing.T, dir, name, content string) {
@@ -50,49 +68,513 @@ func writeFile(t *testing.T, dir, name, content string) {
 	}
 }
 
-// pushFile commits a new file on branch in peer and pushes it.
-func pushFile(t *testing.T, peer *gittest.Repo, branch, name string) {
+func commitFile(t *testing.T, r *gittest.Repo, name, content, msg string) string {
 	t.Helper()
-	peer.Checkout(t, branch)
-	writeFile(t, peer.Dir, name, "hi\n")
-	peer.Git(t, "add", name)
-	peer.Git(t, "commit", "-m", "add "+name)
-	peer.Push(t, "origin", branch)
+	writeFile(t, r.Dir, name, content)
+	r.Git(t, "add", name)
+	r.Git(t, "commit", "-m", msg)
+	return r.Git(t, "rev-parse", "HEAD")
 }
 
-func TestSync_FastForwardNonCurrentBranch(t *testing.T) {
-	remote := gittest.NewBare(t)
-	local := remote.Clone(t)
-	peer := remote.Clone(t)
+// pushCommit commits a new file named msg on branch in peer, pushes it, and returns its SHA.
+func pushCommit(t *testing.T, peer *gittest.Repo, branch, msg string) string {
+	t.Helper()
+	peer.Checkout(t, branch)
+	sha := peer.Commit(t, msg)
+	peer.Push(t, "origin", branch)
+	return sha
+}
 
-	peer.CreateBranch(t, "feature")
-	peer.Checkout(t, "feature")
-	peer.Commit(t, "feature start")
-	peer.Push(t, "origin", "feature")
-
+// track fetches and creates a local branch tracking origin/branch.
+func track(t *testing.T, local *gittest.Repo, branch string) {
+	t.Helper()
 	local.Git(t, "fetch", "origin")
-	local.Git(t, "checkout", "-b", "feature", "--track", "origin/feature")
-	local.Checkout(t, "main")
-	oldSHA := local.Git(t, "rev-parse", "refs/heads/feature")
+	local.Git(t, "branch", "--track", branch, "origin/"+branch)
+}
 
-	newSHA := peer.Commit(t, "feature more")
-	peer.Push(t, "origin", "feature")
+// publish creates branch at peer's HEAD, pushes it, and tracks it in local.
+func publish(t *testing.T, peer, local *gittest.Repo, branch string) {
+	t.Helper()
+	peer.CreateBranch(t, branch)
+	peer.Push(t, "origin", branch)
+	track(t, local, branch)
+}
+
+// refSHA returns the branch tip, or "" if the branch is absent.
+func refSHA(t *testing.T, r *gittest.Repo, branch string) string {
+	t.Helper()
+	return r.Git(t, "for-each-ref", "--format=%(objectname)", "refs/heads/"+branch)
+}
+
+func wantRef(t *testing.T, r *gittest.Repo, branch, want string) {
+	t.Helper()
+	if got := refSHA(t, r, branch); got != want {
+		t.Errorf("%s = %q, want %q", branch, got, want)
+	}
+}
+
+func wantOutput(t *testing.T, out, want string) {
+	t.Helper()
+	if !strings.Contains(out, want) {
+		t.Errorf("output = %q, want it to contain %q", out, want)
+	}
+}
+
+func currentBranch(t *testing.T, r *gittest.Repo) string {
+	t.Helper()
+	return r.Git(t, "rev-parse", "--abbrev-ref", "HEAD")
+}
+
+func TestSync_FastForward(t *testing.T) {
+	tests := []struct {
+		name    string
+		tracked bool
+		current bool
+	}{
+		{name: "tracked branch", tracked: true},
+		{name: "current branch", tracked: true, current: true},
+		// branchToRemote is unset, so sync() falls back to the matching remote ref.
+		{name: "untracked branch with matching remote"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			local, peer := newRepos(t)
+			peer.CreateBranch(t, "feature")
+			peer.Push(t, "origin", "feature")
+			local.Git(t, "fetch", "origin")
+			if tt.tracked {
+				local.Git(t, "branch", "--track", "feature", "origin/feature")
+			} else {
+				local.CreateBranch(t, "feature")
+			}
+			wantBranch := "main"
+			if tt.current {
+				local.Checkout(t, "feature")
+				wantBranch = "feature"
+			}
+			oldSHA := refSHA(t, local, "feature")
+			newSHA := pushCommit(t, peer, "feature", "feature more")
+
+			local.Chdir(t)
+			out := mustSync(t, options{})
+
+			wantOutput(t, out, "Updated branch feature (was "+oldSHA[:7]+")")
+			wantRef(t, local, "feature", newSHA)
+			if got := currentBranch(t, local); got != wantBranch {
+				t.Errorf("current branch = %q, want %q", got, wantBranch)
+			}
+			if got := local.Git(t, "status", "--porcelain"); got != "" {
+				t.Errorf("status = %q, want clean", got)
+			}
+		})
+	}
+}
+
+func TestSync_NoTrackingConfigAtAll(t *testing.T) {
+	local, peer := newRepos(t)
+	local.Git(t, "config", "--unset", "branch.main.remote")
+	local.Git(t, "config", "--unset", "branch.main.merge")
+	newSHA := pushCommit(t, peer, "main", "main more")
 
 	local.Chdir(t)
+	mustSync(t, options{})
 
-	out, err := runSync(t, false)
-	if err != nil {
-		t.Fatalf("sync() error: %v\noutput: %s", err, out)
+	wantRef(t, local, "main", newSHA)
+}
+
+func TestSync_NothingToUpdateIsSilent(t *testing.T) {
+	local := gittest.NewBare(t).Clone(t)
+	local.CreateBranch(t, "solo") // no matching remote branch
+	sha := refSHA(t, local, "main")
+
+	local.Chdir(t)
+	if out := mustSync(t, options{}); out != "" {
+		t.Errorf("output = %q, want none", out)
 	}
-	if want := "Updated branch feature (was " + oldSHA[:7] + ")"; !strings.Contains(out, want) {
-		t.Fatalf("output = %q, want it to contain %q", out, want)
+	wantRef(t, local, "main", sha)
+	wantRef(t, local, "solo", sha)
+}
+
+func TestSync_DivergedBranchWarnsAndKeeps(t *testing.T) {
+	local, peer := newRepos(t)
+	publish(t, peer, local, "feature")
+	local.Checkout(t, "feature")
+	localSHA := local.Commit(t, "local work")
+	pushCommit(t, peer, "feature", "remote work")
+
+	local.Chdir(t)
+	out := mustSync(t, options{})
+
+	wantOutput(t, out, "warning: 'feature' seems to contain unpushed commits")
+	wantRef(t, local, "feature", localSHA)
+}
+
+func TestSync_MultipleBranchesAreHandledIndependently(t *testing.T) {
+	local, peer := newRepos(t)
+	for _, b := range []string{"behind", "merged", "ahead"} {
+		publish(t, peer, local, b)
+	}
+	local.CreateBranch(t, "solo")
+	soloSHA := refSHA(t, local, "solo")
+
+	local.Checkout(t, "ahead")
+	aheadSHA := local.Commit(t, "unpushed")
+	local.Checkout(t, "main")
+
+	behindSHA := pushCommit(t, peer, "behind", "behind more")
+	peer.Push(t, "origin", "--delete", "merged")
+
+	local.Chdir(t)
+	out := mustSync(t, withPrune)
+
+	wantOutput(t, out, "Updated branch behind")
+	wantOutput(t, out, "Deleted branch merged")
+	wantOutput(t, out, "warning: 'ahead' seems to contain unpushed commits")
+	wantRef(t, local, "behind", behindSHA)
+	wantRef(t, local, "merged", "")
+	wantRef(t, local, "ahead", aheadSHA)
+	wantRef(t, local, "solo", soloSHA)
+}
+
+func TestSync_Errors(t *testing.T) {
+	tests := []struct {
+		name    string
+		setup   func(t *testing.T, local *gittest.Repo)
+		wantErr string
+	}{
+		{"not a git repository", func(t *testing.T, _ *gittest.Repo) { t.Chdir(t.TempDir()) }, "not a git repository"},
+		{"no remote", func(t *testing.T, local *gittest.Repo) {
+			local.Git(t, "remote", "remove", "origin")
+		}, "could not find a remote"},
+		{"fetch fails", func(t *testing.T, local *gittest.Repo) {
+			local.Git(t, "remote", "set-url", "origin", filepath.Join(local.Dir, "does-not-exist"))
+		}, "does-not-exist"},
+		{"invalid merge.autoStash", func(t *testing.T, local *gittest.Repo) {
+			local.Git(t, "config", "--local", "merge.autoStash", "invalid")
+		}, "merge.autoStash"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			local, peer := newRepos(t)
+			oldSHA := refSHA(t, local, "main")
+			pushCommit(t, peer, "main", "upstream")
+			local.Chdir(t)
+			tt.setup(t, local)
+
+			out, err := runSync(t, options{})
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("sync() error = %v, want it to contain %q\noutput: %s", err, tt.wantErr, out)
+			}
+			wantRef(t, local, "main", oldSHA)
+			if got := local.Git(t, "stash", "list"); got != "" {
+				t.Errorf("stash list = %q, want empty", got)
+			}
+			if got := local.Git(t, "status", "--porcelain"); got != "" {
+				t.Errorf("status = %q, want clean", got)
+			}
+		})
+	}
+}
+
+func TestSync_ForceMovedTagIsIgnored(t *testing.T) {
+	local, peer := newRepos(t)
+
+	// A moved tag would cause fetch.pruneTags to fail the fetch.
+	local.Git(t, "config", "fetch.pruneTags", "true")
+	peer.Git(t, "tag", "nightly")
+	peer.Push(t, "origin", "nightly")
+	local.Git(t, "fetch", "origin", "tag", "nightly")
+
+	newSHA := pushCommit(t, peer, "main", "new nightly commit")
+	peer.Git(t, "tag", "-f", "nightly")
+	peer.Push(t, "origin", "nightly", "--force")
+
+	local.Chdir(t)
+	mustSync(t, options{})
+
+	if got := local.Git(t, "rev-parse", "refs/remotes/origin/main"); got != newSHA {
+		t.Errorf("origin/main = %q, want %q", got, newSHA)
+	}
+}
+
+func TestSync_DeletedUpstreamWithoutPruneKeepsBranch(t *testing.T) {
+	local, peer := newRepos(t)
+	publish(t, peer, local, "feature")
+	sha := refSHA(t, local, "feature")
+	peer.Push(t, "origin", "--delete", "feature")
+
+	local.Chdir(t)
+	out := mustSync(t, options{})
+
+	wantOutput(t, out, "warning: 'feature' was deleted on origin\n")
+	wantRef(t, local, "feature", sha)
+}
+
+func TestSync_PruneCurrentBranchSwitchesToUpdatedDefault(t *testing.T) {
+	local, peer := newRepos(t)
+	publish(t, peer, local, "feature")
+	local.Checkout(t, "feature")
+	featureSHA := refSHA(t, local, "feature")
+
+	// Pruning feature checks out main before sync reaches its update.
+	peer.Push(t, "origin", "--delete", "feature")
+	newMain := pushCommit(t, peer, "main", "main more")
+
+	local.Chdir(t)
+	out := mustSync(t, withPrune)
+
+	wantOutput(t, out, "Deleted branch feature (was "+featureSHA[:7]+")")
+	wantRef(t, local, "feature", "")
+	wantRef(t, local, "main", newMain)
+	if got := currentBranch(t, local); got != "main" {
+		t.Errorf("current branch = %q, want main", got)
+	}
+	if got := local.Git(t, "status", "--porcelain"); got != "" {
+		t.Errorf("status = %q, want clean", got)
+	}
+}
+
+func TestSync_PruneStopsWhenSwitchFails(t *testing.T) {
+	local, peer := newRepos(t)
+	commitFile(t, peer, "shared.txt", "base\n", "add shared file")
+	peer.Push(t, "origin", "main")
+	publish(t, peer, local, "feature")
+	local.Checkout(t, "feature")
+	featureSHA := refSHA(t, local, "feature")
+
+	commitFile(t, peer, "shared.txt", "upstream edit\n", "edit shared file")
+	peer.Push(t, "origin", "main")
+	peer.Push(t, "origin", "--delete", "feature")
+	// Edit a file that differs on main to block checkout.
+	writeFile(t, local.Dir, "shared.txt", "local edit\n")
+
+	local.Chdir(t)
+	if _, err := runSync(t, withPrune); err == nil {
+		t.Fatal("sync() error = nil, want checkout failure")
 	}
 
-	if got := local.Git(t, "rev-parse", "refs/heads/feature"); got != newSHA {
-		t.Fatalf("local refs/heads/feature = %q, want %q", got, newSHA)
+	wantRef(t, local, "feature", featureSHA)
+	if got := currentBranch(t, local); got != "feature" {
+		t.Errorf("current branch = %q, want feature", got)
 	}
-	if got := local.Git(t, "rev-parse", "--abbrev-ref", "HEAD"); got != "main" {
-		t.Fatalf("current branch = %q, want %q (should not switch)", got, "main")
+	if b, err := os.ReadFile(filepath.Join(local.Dir, "shared.txt")); err != nil || string(b) != "local edit\n" {
+		t.Errorf("shared.txt = %q, %v, want the local edit", b, err)
+	}
+}
+
+func TestSync_PruneKeepsBranchWithRemoteButNoUpstream(t *testing.T) {
+	local := gittest.NewBare(t).Clone(t)
+	// A remote alone does not establish an upstream branch.
+	local.CreateBranch(t, "feature")
+	local.Git(t, "config", "branch.feature.remote", "origin")
+	sha := refSHA(t, local, "feature")
+
+	local.Chdir(t)
+	mustSync(t, withPrune)
+
+	wantRef(t, local, "feature", sha)
+}
+
+// diverge commits base to name on main, then gives feature and main different edits of it.
+func diverge(name, base, feature, main string) func(*testing.T, *gittest.Repo) {
+	return func(t *testing.T, p *gittest.Repo) {
+		commitFile(t, p, name, base, "base")
+		p.CreateBranch(t, "feature")
+		p.Checkout(t, "feature")
+		commitFile(t, p, name, feature, "feature edit")
+		p.Checkout(t, "main")
+		commitFile(t, p, name, main, "main edit")
+	}
+}
+
+// conflictingRebase rebase-merges the picked feature commits, then edits main
+// on the line feature changed so merging feature conflicts.
+func conflictingRebase(pick ...string) func(*testing.T, *gittest.Repo) {
+	return func(t *testing.T, p *gittest.Repo) {
+		commitFile(t, p, "f", "1\n2\n3\n", "base")
+		p.CreateBranch(t, "feature")
+		p.Checkout(t, "feature")
+		commitFile(t, p, "f", "ONE\n2\n3\n", "one")
+		p.Commit(t, "g.txt")
+		p.Checkout(t, "main")
+		// Give cherry-picked commits a new parent to force patch matching.
+		p.Commit(t, "unrelated.txt")
+		p.Git(t, append([]string{"cherry-pick"}, pick...)...)
+		commitFile(t, p, "f", "UNO\n2\n3\n", "edit the same line")
+		if p.Git(t, "merge-base", "feature", "main") == p.Git(t, "rev-parse", "feature") {
+			t.Fatal("feature is an ancestor of main, so sync would skip the patch-id check")
+		}
+	}
+}
+
+func featureOneTwo(t *testing.T, p *gittest.Repo) {
+	t.Helper()
+	p.CreateBranch(t, "feature")
+	p.Checkout(t, "feature")
+	p.Commit(t, "a.txt")
+	p.Commit(t, "b.txt")
+	p.Checkout(t, "main")
+}
+
+func mergeDriver(t *testing.T, local *gittest.Repo) {
+	local.Git(t, "config", "merge.ours.driver", "true")
+}
+
+func TestSync_PruneMergeShapes(t *testing.T) {
+	const twoStanzas = "a\nb\nc\nd\ne\nf\nX\na\nb\nc\nd\ne\nf\n"
+	tests := []struct {
+		name        string
+		peer        func(t *testing.T, p *gittest.Repo)
+		local       func(t *testing.T, l *gittest.Repo)
+		current     bool
+		wantDeleted bool
+	}{
+		{
+			name: "unmerged",
+			peer: func(t *testing.T, p *gittest.Repo) {
+				p.CreateBranch(t, "feature")
+				p.Checkout(t, "feature")
+				p.Commit(t, "feature work")
+			},
+		},
+		{
+			name: "unmerged current branch",
+			peer: func(t *testing.T, p *gittest.Repo) {
+				p.CreateBranch(t, "feature")
+				p.Checkout(t, "feature")
+				p.Commit(t, "feature work")
+			},
+			current: true,
+		},
+		{
+			name: "squash merged",
+			peer: func(t *testing.T, p *gittest.Repo) {
+				featureOneTwo(t, p)
+				p.Git(t, "merge", "--squash", "feature")
+				p.Git(t, "commit", "-m", "squashed")
+				p.Commit(t, "later")
+			},
+			wantDeleted: true,
+		},
+		{
+			name: "rebase merged",
+			peer: func(t *testing.T, p *gittest.Repo) {
+				featureOneTwo(t, p)
+				p.Git(t, "cherry-pick", "feature~1", "feature")
+				p.Commit(t, "later")
+			},
+			wantDeleted: true,
+		},
+		{
+			name: "squash merged then edited on main",
+			peer: func(t *testing.T, p *gittest.Repo) {
+				featureOneTwo(t, p)
+				p.Git(t, "merge", "--squash", "feature")
+				p.Git(t, "commit", "-m", "squashed")
+				commitFile(t, p, "a.txt", "edited later", "edit a.txt")
+			},
+			wantDeleted: true,
+		},
+		{
+			// Only merge-tree can match this change because main has no matching patch.
+			name: "squash merged with extra edits",
+			peer: func(t *testing.T, p *gittest.Repo) {
+				featureOneTwo(t, p)
+				p.Git(t, "merge", "--squash", "feature")
+				commitFile(t, p, "extra.txt", "edited while merging", "squashed with extras")
+			},
+			wantDeleted: true,
+		},
+		{name: "rebase merged with conflicting edit", peer: conflictingRebase("feature~1", "feature"), wantDeleted: true},
+		{name: "partly rebase merged with conflicting edit", peer: conflictingRebase("feature~1")},
+		{
+			name: "work only in merge commit",
+			peer: func(t *testing.T, p *gittest.Repo) {
+				p.CreateBranch(t, "feature")
+				p.Checkout(t, "feature")
+				p.Commit(t, "one")
+				p.Checkout(t, "main")
+				p.Commit(t, "other")
+				p.Checkout(t, "feature")
+				p.Git(t, "merge", "--no-ff", "--no-commit", "main")
+				commitFile(t, p, "evil.txt", "only here", "merge main")
+				p.Checkout(t, "main")
+				p.Git(t, "cherry-pick", "feature^1")
+			},
+		},
+		{
+			name: "commits net to nothing",
+			peer: func(t *testing.T, p *gittest.Repo) {
+				p.CreateBranch(t, "feature")
+				p.Checkout(t, "feature")
+				p.Commit(t, "add")
+				p.Git(t, "revert", "--no-edit", "HEAD")
+				p.Checkout(t, "main")
+			},
+		},
+		{name: "whitespace-only difference", peer: diverge("p.py", "if x:\n    y = 1\n", "if x:\n        y = 1\n", "if x:\n  y = 1\n")},
+		{
+			name: "merge driver in .gitattributes",
+			peer: func(t *testing.T, p *gittest.Repo) {
+				commitFile(t, p, ".gitattributes", "CHANGELOG merge=ours\n", "attributes")
+				diverge("CHANGELOG", "base\n", "feature entry\n", "main entry\n")(t, p)
+			},
+			local: mergeDriver,
+		},
+		{
+			name: "merge driver in info/attributes",
+			peer: diverge("CHANGELOG", "base\n", "feature entry\n", "main entry\n"),
+			local: func(t *testing.T, l *gittest.Repo) {
+				mergeDriver(t, l)
+				writeFile(t, l.Dir, ".git/info/attributes", "CHANGELOG merge=ours\n")
+			},
+		},
+		{
+			// Patch IDs match even when the patch lands elsewhere.
+			name: "same change at another location",
+			peer: diverge("f", twoStanzas, "a\nb\nc\nNEW\nd\ne\nf\nX\na\nb\nc\nd\ne\nf\n", "a\nb\nc\nd\ne\nf\nX\na\nb\nc\nNEW\nd\ne\nf\n"),
+		},
+		{
+			// A merge attribute makes the merge-tree result unavailable.
+			name:  "same change at another location with merge attribute",
+			peer:  diverge("f", twoStanzas, "a\nb\nc\nNEW\nd\ne\nf\nX\na\nb\nc\nd\ne\nf\n", "a\nb\nc\nd\ne\nf\nX\na\nb\nc\nNEW\nd\ne\nf\n"),
+			local: func(t *testing.T, l *gittest.Repo) { writeFile(t, l.Dir, ".git/info/attributes", "other merge=ours\n") },
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			local, peer := newRepos(t)
+			tt.peer(t, peer)
+			peer.Push(t, "origin", "main", "feature")
+			track(t, local, "feature")
+			if tt.local != nil {
+				tt.local(t, local)
+			}
+			if tt.current {
+				local.Checkout(t, "feature")
+			}
+			featureSHA := refSHA(t, local, "feature")
+			peer.Push(t, "origin", "--delete", "feature")
+
+			local.Chdir(t)
+			out := mustSync(t, withPrune)
+
+			if got := local.Git(t, "for-each-ref", "refs/remotes/origin/feature"); got != "" {
+				t.Errorf("origin/feature = %q, want pruned", got)
+			}
+			if tt.wantDeleted {
+				wantOutput(t, out, "Deleted branch feature (was "+featureSHA[:7]+")")
+				wantRef(t, local, "feature", "")
+				return
+			}
+			wantOutput(t, out, "warning: 'feature' was deleted on origin, but appears not merged into 'main'")
+			wantRef(t, local, "feature", featureSHA)
+			if tt.current {
+				if got := currentBranch(t, local); got != "feature" {
+					t.Errorf("current branch = %q, want feature (should not switch away from unmerged work)", got)
+				}
+			}
+		})
 	}
 }
 
@@ -100,1007 +582,354 @@ func TestSync_FastForwardNonCurrentBranch(t *testing.T) {
 // "other-branch" sorts after main so tests can check sync keeps going.
 func worktreeSetup(t *testing.T) (local, peer, work *gittest.Repo) {
 	t.Helper()
-	remote := gittest.NewBare(t)
-	local = remote.Clone(t)
-	peer = remote.Clone(t)
-
-	peer.CreateBranch(t, "other-branch")
-	peer.Push(t, "origin", "other-branch")
-	local.Git(t, "fetch", "origin")
-	local.Git(t, "branch", "--track", "other-branch", "origin/other-branch")
+	local, peer = newRepos(t)
+	publish(t, peer, local, "other-branch")
 
 	dir := filepath.Join(t.TempDir(), "work")
 	local.Git(t, "worktree", "add", "-b", "work", dir, "main")
 	return local, peer, &gittest.Repo{Dir: dir}
 }
 
-func pushMainAndOther(t *testing.T, peer *gittest.Repo) {
+// addWorktree adds a linked worktree on branch, even if it is already checked out elsewhere.
+func addWorktree(t *testing.T, repo *gittest.Repo, branch string) {
 	t.Helper()
-	peer.Commit(t, "main more")
-	peer.Push(t, "origin", "main")
-	peer.Checkout(t, "other-branch")
-	peer.Commit(t, "other more")
-	peer.Push(t, "origin", "other-branch")
+	repo.Git(t, "worktree", "add", "--force", filepath.Join(t.TempDir(), "extra"), branch)
 }
 
-func TestSync_FastForwardBranchCheckedOutInOtherWorktree(t *testing.T) {
-	local, peer, work := worktreeSetup(t)
+// stopRebase pauses a rebase onto main at the first commit.
+func stopRebase(t *testing.T, repo *gittest.Repo) {
+	t.Helper()
+	repo.Git(t, "-c", "sequence.editor=sed -i.bak s/^pick/edit/", "rebase", "-i", "main")
+	if _, err := os.Stat(repo.Git(t, "rev-parse", "--path-format=absolute", "--git-path", "rebase-merge")); err != nil {
+		t.Fatalf("rebase did not stop: %v", err)
+	}
+}
 
-	pushFile(t, peer, "main", "f.txt")
-	newSHA := peer.Git(t, "rev-parse", "HEAD")
+type localChange uint8
 
-	work.Chdir(t)
-	if out, err := runSync(t, false); err != nil {
-		t.Fatalf("sync() error: %v\noutput: %s", err, out)
+const (
+	noChange localChange = iota
+	unstagedChange
+	stagedChange
+)
+
+func TestSync_Autostash(t *testing.T) {
+	const (
+		localChangesWarning = "warning: 'main' not updated: %s has local changes\n"
+		inProgressWarning   = "warning: 'main' not updated: %s has an operation in progress\n"
+	)
+	tests := []struct {
+		name        string
+		mode        autostashMode
+		config      string
+		change      localChange
+		linked      bool
+		inProgress  bool
+		updated     bool
+		wantWarning string
+	}{
+		{name: "dirty current worktree", mode: autostashOn, change: unstagedChange, updated: true},
+		{name: "enabled by config", config: "true", change: unstagedChange, updated: true},
+		{name: "flag disables config", mode: autostashOff, config: "true", change: unstagedChange, wantWarning: localChangesWarning},
+		{name: "operation in progress", mode: autostashOn, inProgress: true, wantWarning: inProgressWarning},
+		{name: "linked worktree mid-operation", mode: autostashOn, linked: true, inProgress: true, wantWarning: inProgressWarning},
+		{name: "disabled by default", change: unstagedChange, wantWarning: localChangesWarning},
+		{name: "dirty linked worktree", mode: autostashOn, config: "true", change: unstagedChange, linked: true, wantWarning: localChangesWarning},
+		{name: "clean linked worktree", mode: autostashOn, config: "true", linked: true, updated: true},
+		{name: "clean current worktree", mode: autostashOn, updated: true},
+		{name: "staged change comes back unstaged", mode: autostashOn, change: stagedChange, updated: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			local, peer, work := worktreeSetup(t)
+			pushCommit(t, peer, "main", "tracked.txt")
+			local.Git(t, "pull", "--ff-only")
+			oldSHA := local.Git(t, "rev-parse", "HEAD")
+			newSHA := pushCommit(t, peer, "main", "upstream change")
+
+			if tt.change != noChange {
+				writeFile(t, local.Dir, "tracked.txt", "local edit\n")
+			}
+			if tt.change == stagedChange {
+				local.Git(t, "add", "tracked.txt")
+			}
+			if tt.inProgress {
+				local.Git(t, "checkout", "--quiet", "-b", "side")
+				local.Commit(t, "side change")
+				local.Checkout(t, "main")
+				local.Git(t, "merge", "--no-ff", "--no-commit", "side")
+			}
+			if tt.config != "" {
+				local.Git(t, "config", "--local", "merge.autoStash", tt.config)
+			}
+
+			if tt.linked {
+				work.Chdir(t)
+			} else {
+				local.Chdir(t)
+			}
+			out := mustSync(t, options{autostash: tt.mode})
+
+			wantSHA := oldSHA
+			if tt.updated {
+				wantSHA = newSHA
+				wantOutput(t, out, "Updated branch main ")
+			}
+			if tt.inProgress {
+				local.Git(t, "rev-parse", "--verify", "MERGE_HEAD")
+			}
+			if tt.wantWarning != "" {
+				wantOutput(t, out, fmt.Sprintf(tt.wantWarning, local.Git(t, "rev-parse", "--show-toplevel")))
+			} else if strings.Contains(out, "warning:") {
+				t.Errorf("output = %q, want no warnings", out)
+			}
+			wantRef(t, local, "main", wantSHA)
+			if got := local.Git(t, "stash", "list"); got != "" {
+				t.Errorf("stash list = %q, want empty", got)
+			}
+			switch {
+			case tt.change != noChange:
+				if b, err := os.ReadFile(filepath.Join(local.Dir, "tracked.txt")); err != nil || string(b) != "local edit\n" {
+					t.Errorf("tracked.txt = %q, %v, want local edit", b, err)
+				}
+				if got := local.Git(t, "diff", "--cached", "--name-only"); got != "" {
+					t.Errorf("staged files = %q, want none", got)
+				}
+			case !tt.inProgress:
+				if got := local.Git(t, "status", "--porcelain"); got != "" {
+					t.Errorf("status = %q, want clean", got)
+				}
+			}
+		})
+	}
+}
+
+func TestSync_AutostashConflict(t *testing.T) {
+	for _, tt := range []struct {
+		stashIndex string
+		unmerged   string
+		gitText    string
+	}{
+		{stashIndex: "false", unmerged: "tracked.txt", gitText: "resulted in conflicts"},
+		// With stash.index=true, this conflict leaves the staged change only in the stash.
+		{stashIndex: "true", gitText: "your changes are safe in the stash"},
+	} {
+		t.Run("stash.index="+tt.stashIndex, func(t *testing.T) {
+			local, peer, _ := worktreeSetup(t)
+			pushCommit(t, peer, "main", "tracked.txt")
+			local.Git(t, "pull", "--ff-only")
+			local.Git(t, "config", "stash.index", tt.stashIndex)
+			oldSHA := local.Git(t, "rev-parse", "HEAD")
+
+			writeFile(t, local.Dir, "tracked.txt", "local edit\n")
+			local.Git(t, "add", "tracked.txt")
+			newSHA := commitFile(t, peer, "tracked.txt", "upstream edit\n", "edit tracked file")
+			peer.Push(t, "origin", "main")
+			otherSHA := pushCommit(t, peer, "other-branch", "later branch update")
+
+			t.Setenv("LC_ALL", "C")
+			local.Chdir(t)
+			out := mustSync(t, options{autostash: autostashOn})
+
+			wantRef(t, local, "main", newSHA)
+			wantRef(t, local, "other-branch", otherSHA)
+			if got := local.Git(t, "diff", "--name-only", "--diff-filter=U"); got != tt.unmerged {
+				t.Errorf("unmerged files = %q, want %q", got, tt.unmerged)
+			}
+			if got := local.Git(t, "stash", "list", "--format=%s"); strings.Contains(got, "\n") || !strings.HasSuffix(got, ": autostash") {
+				t.Errorf("stash list = %q, want one autostash entry", got)
+			}
+			if got := local.Git(t, "show", "stash@{0}:tracked.txt"); got != "local edit" {
+				t.Errorf("stashed tracked.txt = %q, want %q", got, "local edit")
+			}
+			head := fmt.Sprintf("Updated branch main (was %s).\n  ", oldSHA[:7])
+			if !strings.HasPrefix(out, head) {
+				t.Errorf("output = %q, want prefix %q", out, head)
+			}
+			if !regexp.MustCompile(`(?m)^  .*` + tt.gitText).MatchString(out) {
+				t.Errorf("output = %q, want indented Git autostash conflict text", out)
+			}
+		})
+	}
+}
+
+func TestSync_AutostashCannotStore(t *testing.T) {
+	local, peer, _ := worktreeSetup(t)
+	pushCommit(t, peer, "main", "tracked.txt")
+	local.Git(t, "pull", "--ff-only")
+
+	writeFile(t, local.Dir, "tracked.txt", "local edit\n")
+	newSHA := commitFile(t, peer, "tracked.txt", "upstream edit\n", "edit tracked file")
+	peer.Push(t, "origin", "main")
+	// Lock refs/stash to block the stash write.
+	lock := filepath.Join(local.Git(t, "rev-parse", "--path-format=absolute", "--git-common-dir"), "refs", "stash.lock")
+	if err := os.WriteFile(lock, nil, 0o644); err != nil {
+		t.Fatal(err)
 	}
 
-	if got := local.Git(t, "rev-parse", "refs/heads/main"); got != newSHA {
-		t.Fatalf("main = %q, want %q", got, newSHA)
+	t.Setenv("LC_ALL", "C")
+	local.Chdir(t)
+	out := mustSync(t, options{autostash: autostashOn})
+
+	wantRef(t, local, "main", newSHA)
+	m := regexp.MustCompile(`cannot store ([0-9a-f]+)`).FindStringSubmatch(out)
+	if m == nil {
+		t.Fatalf("output = %q, want Git's cannot store error", out)
 	}
-	if got := local.Git(t, "status", "--porcelain"); got != "" {
-		t.Fatalf("primary worktree status = %q, want clean", got)
-	}
-	if _, err := os.Stat(filepath.Join(local.Dir, "f.txt")); err != nil {
-		t.Fatalf("f.txt missing from primary worktree: %v", err)
+	if got := local.Git(t, "show", m[1]+":tracked.txt"); got != "local edit" {
+		t.Errorf("lost stash tracked.txt = %q, want %q", got, "local edit")
 	}
 }
 
 func TestSync_UntrackedFileInOtherWorktreeDoesNotBlockFastForward(t *testing.T) {
 	local, peer, work := worktreeSetup(t)
-
-	pushFile(t, peer, "main", "f.txt")
-
+	newSHA := pushCommit(t, peer, "main", "f.txt")
 	writeFile(t, local.Dir, "junk", "x\n")
 
 	work.Chdir(t)
-	if out, err := runSync(t, false); err != nil {
-		t.Fatalf("sync() error: %v\noutput: %s", err, out)
-	}
+	mustSync(t, options{})
 
-	if _, err := os.Stat(filepath.Join(local.Dir, "f.txt")); err != nil {
-		t.Fatalf("f.txt missing from primary worktree: %v", err)
-	}
+	wantRef(t, local, "main", newSHA)
 	if got := local.Git(t, "status", "--porcelain"); got != "?? junk" {
-		t.Fatalf("primary status = %q, want only the untracked file", got)
+		t.Errorf("primary status = %q, want only the untracked file", got)
 	}
 }
 
-func TestSync_UntrackedFileCollisionInOtherWorktreeIsSkipped(t *testing.T) {
-	local, peer, work := worktreeSetup(t)
-	oldMain := local.Git(t, "rev-parse", "refs/heads/main")
-
-	writeFile(t, peer.Dir, "f.txt", "upstream\n")
-	peer.Git(t, "add", "f.txt")
-	peer.Git(t, "commit", "-m", "add f")
-	peer.Push(t, "origin", "main")
-
-	// Same path as the incoming file, so the merge must refuse.
-	mine := filepath.Join(local.Dir, "f.txt")
-	writeFile(t, local.Dir, "f.txt", "mine\n")
-
-	work.Chdir(t)
-	out, err := runSync(t, false)
-	if err != nil {
-		t.Fatalf("sync() error: %v\noutput: %s", err, out)
-	}
-	if want := "warning: 'main' not updated in"; !strings.Contains(out, want) {
-		t.Fatalf("output = %q, want it to contain %q", out, want)
-	}
-	if got := local.Git(t, "rev-parse", "refs/heads/main"); got != oldMain {
-		t.Fatalf("main = %q, want unchanged %q", got, oldMain)
-	}
-	if b, _ := os.ReadFile(mine); string(b) != "mine\n" {
-		t.Fatalf("f.txt = %q, want it untouched", b)
-	}
-}
-
-func TestSync_DeletedCurrentBranchWithDefaultBranchHeldElsewhereIsKept(t *testing.T) {
-	local, peer, work := worktreeSetup(t)
-
-	// feature is merged, gone upstream, and current in work; main is held by local.
-	peer.CreateBranch(t, "feature")
-	peer.Push(t, "origin", "feature")
-	work.Git(t, "fetch", "origin")
-	work.Git(t, "checkout", "--quiet", "-b", "feature", "--track", "origin/feature")
-	peer.Git(t, "push", "origin", "--delete", "feature")
-
-	work.Chdir(t)
-	out, err := runSync(t, true)
-	if err != nil {
-		t.Fatalf("sync() error: %v\noutput: %s", err, out)
-	}
-	if want := "warning: 'feature' was deleted on origin, but 'main' is checked out in"; !strings.Contains(out, want) {
-		t.Fatalf("output = %q, want it to contain %q", out, want)
-	}
-	if got := work.Git(t, "rev-parse", "--abbrev-ref", "HEAD"); got != "feature" {
-		t.Fatalf("work branch = %q, want %q (should stay)", got, "feature")
-	}
-	local.Git(t, "rev-parse", "--verify", "refs/heads/feature")
-}
-
-func TestSync_UnavailableOtherWorktreeIsSkippedAndSyncContinues(t *testing.T) {
+func TestSync_OtherWorktreeIsSkippedAndSyncContinues(t *testing.T) {
 	tests := []struct {
 		name  string
 		setup func(t *testing.T, local *gittest.Repo)
+		want  string
 	}{
 		{"dirty", func(t *testing.T, local *gittest.Repo) {
 			writeFile(t, local.Dir, "wip.txt", "wip\n")
 			local.Git(t, "add", "wip.txt")
-		}},
+		}, " has local changes"},
 		{"missing directory", func(t *testing.T, local *gittest.Repo) {
-			// Give main its own worktree, then delete the directory.
+			// A missing worktree makes the status check fail.
 			gone := filepath.Join(t.TempDir(), "gone")
 			local.Git(t, "checkout", "--quiet", "--detach")
 			local.Git(t, "worktree", "add", gone, "main")
 			if err := os.RemoveAll(gone); err != nil {
 				t.Fatal(err)
 			}
-		}},
+		}, "warning: 'main' not updated: "},
+		{"untracked file collides with incoming file", func(t *testing.T, local *gittest.Repo) {
+			writeFile(t, local.Dir, "main more", "mine\n")
+		}, "warning: 'main' not updated in "},
+		{"checked out in several worktrees", func(t *testing.T, local *gittest.Repo) {
+			addWorktree(t, local, "main")
+		}, "warning: 'main' is checked out in several worktrees"},
 	}
-
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			local, peer, work := worktreeSetup(t)
-			oldMain := local.Git(t, "rev-parse", "refs/heads/main")
-			pushMainAndOther(t, peer)
+			oldMain := refSHA(t, local, "main")
+			pushCommit(t, peer, "main", "main more")
+			otherSHA := pushCommit(t, peer, "other-branch", "other more")
 			tt.setup(t, local)
+			status := local.Git(t, "status", "--porcelain")
 
 			work.Chdir(t)
-			out, err := runSync(t, false)
-			if err != nil {
-				t.Fatalf("sync() error: %v\noutput: %s", err, out)
-			}
-			if want := "warning: 'main' not updated: "; !strings.Contains(out, want) {
-				t.Fatalf("output = %q, want it to contain %q", out, want)
-			}
-			if got := local.Git(t, "rev-parse", "refs/heads/main"); got != oldMain {
-				t.Fatalf("main = %q, want unchanged %q", got, oldMain)
-			}
-			if got, want := local.Git(t, "rev-parse", "refs/heads/other-branch"), peer.Git(t, "rev-parse", "HEAD"); got != want {
-				t.Fatalf("other-branch = %q, want %q (sync should continue)", got, want)
+			out := mustSync(t, options{})
+
+			wantOutput(t, out, tt.want)
+			wantRef(t, local, "main", oldMain)
+			wantRef(t, local, "other-branch", otherSHA)
+			if got := local.Git(t, "status", "--porcelain"); got != status {
+				t.Errorf("skipped worktree status = %q, want %q", got, status)
 			}
 		})
 	}
 }
 
-func TestSync_DeletedUpstreamBranchCheckedOutElsewhereIsKept(t *testing.T) {
-	local, peer, work := worktreeSetup(t)
-
-	// other-branch is merged, gone upstream, and checked out in local.
-	local.Git(t, "checkout", "--quiet", "other-branch")
-	peer.Git(t, "push", "origin", "--delete", "other-branch")
-
-	work.Chdir(t)
-	out, err := runSync(t, true)
-	if err != nil {
-		t.Fatalf("sync() error: %v\noutput: %s", err, out)
-	}
-	if want := "warning: 'other-branch' was deleted on origin, but is checked out in"; !strings.Contains(out, want) {
-		t.Fatalf("output = %q, want it to contain %q", out, want)
-	}
-	local.Git(t, "rev-parse", "--verify", "refs/heads/other-branch")
-}
-
-func TestSync_FastForwardCurrentBranch(t *testing.T) {
-	remote := gittest.NewBare(t)
-	local := remote.Clone(t)
-	peer := remote.Clone(t)
-
-	peer.CreateBranch(t, "feature")
-	peer.Checkout(t, "feature")
-	peer.Commit(t, "feature start")
-	peer.Push(t, "origin", "feature")
-
+func TestSync_MidRebaseWorktreeIsLeftAlone(t *testing.T) {
+	local, peer, _ := worktreeSetup(t)
+	pushCommit(t, peer, "other-branch", "f.txt")
 	local.Git(t, "fetch", "origin")
-	local.Git(t, "checkout", "-b", "feature", "--track", "origin/feature")
-	oldSHA := local.Git(t, "rev-parse", "HEAD")
+	local.Git(t, "branch", "-f", "other-branch", "origin/other-branch")
+	local.Commit(t, "main moves on")
 
-	newSHA := peer.Commit(t, "feature more")
-	peer.Push(t, "origin", "feature")
-
-	local.Chdir(t)
-
-	out, err := runSync(t, false)
-	if err != nil {
-		t.Fatalf("sync() error: %v\noutput: %s", err, out)
-	}
-	if want := "Updated branch feature (was " + oldSHA[:7] + ")"; !strings.Contains(out, want) {
-		t.Fatalf("output = %q, want it to contain %q", out, want)
-	}
-
-	if got := local.Git(t, "rev-parse", "HEAD"); got != newSHA {
-		t.Fatalf("local HEAD = %q, want %q", got, newSHA)
-	}
-	if got := local.Git(t, "rev-parse", "--abbrev-ref", "HEAD"); got != "feature" {
-		t.Fatalf("current branch = %q, want %q", got, "feature")
-	}
-}
-
-func TestSync_IdenticalBranchIsNoOp(t *testing.T) {
-	remote := gittest.NewBare(t)
-	local := remote.Clone(t)
-
-	wantSHA := local.Git(t, "rev-parse", "refs/heads/main")
+	rb := &gittest.Repo{Dir: filepath.Join(t.TempDir(), "rb")}
+	local.Git(t, "worktree", "add", rb.Dir, "other-branch")
+	stopRebase(t, rb)
+	oldOther := refSHA(t, local, "other-branch")
+	pushCommit(t, peer, "other-branch", "g.txt")
 
 	local.Chdir(t)
+	out := mustSync(t, options{})
 
-	out, err := runSync(t, false)
-	if err != nil {
-		t.Fatalf("sync() error: %v\noutput: %s", err, out)
+	wantOutput(t, out, "warning: 'other-branch' not updated: ")
+	wantRef(t, local, "other-branch", oldOther)
+	if got := rb.Git(t, "status", "--porcelain"); got != "" {
+		t.Errorf("rebasing worktree status = %q, want clean", got)
 	}
-	if out != "" {
-		t.Fatalf("output = %q, want none", out)
-	}
-
-	if got := local.Git(t, "rev-parse", "refs/heads/main"); got != wantSHA {
-		t.Fatalf("local refs/heads/main = %q, want unchanged %q", got, wantSHA)
-	}
-	if got := local.Git(t, "rev-parse", "--abbrev-ref", "HEAD"); got != "main" {
-		t.Fatalf("current branch = %q, want %q", got, "main")
+	if _, err := os.Stat(filepath.Join(rb.Dir, "g.txt")); err == nil {
+		t.Error("g.txt appeared in the rebasing worktree")
 	}
 }
 
-func TestSync_DeletedUpstreamMergedBranchIsDeleted(t *testing.T) {
-	remote := gittest.NewBare(t)
-	peer := remote.Clone(t)
-	local := remote.Clone(t)
-
-	peer.CreateBranch(t, "feature")
-	peer.Push(t, "origin", "feature")
-
-	local.Git(t, "fetch", "origin")
-	local.Git(t, "checkout", "-b", "feature", "--track", "origin/feature")
-
-	peer.Push(t, "origin", "--delete", "feature")
+func TestSync_WorktreePathWithNewlineIsUpdated(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows paths cannot contain a newline")
+	}
+	local, peer, _ := worktreeSetup(t)
+	wt := &gittest.Repo{Dir: filepath.Join(t.TempDir(), "a\nb")}
+	local.Git(t, "worktree", "add", wt.Dir, "other-branch")
+	newSHA := pushCommit(t, peer, "other-branch", "f.txt")
 
 	local.Chdir(t)
+	mustSync(t, options{})
 
-	out, err := runSync(t, true)
-	if err != nil {
-		t.Fatalf("sync() error: %v\noutput: %s", err, out)
-	}
-	if want := "Deleted branch feature (was "; !strings.Contains(out, want) {
-		t.Fatalf("output = %q, want it to contain %q", out, want)
-	}
-
-	if got := local.Git(t, "rev-parse", "--abbrev-ref", "HEAD"); got != "main" {
-		t.Fatalf("current branch = %q, want %q (should check out default branch)", got, "main")
-	}
-	if got := local.Git(t, "for-each-ref", "refs/remotes/origin/feature"); got != "" {
-		t.Fatalf("refs/remotes/origin/feature = %q, want pruned", got)
-	}
-
-	branches := local.Git(t, "for-each-ref", "--format=%(refname:short)", "refs/heads/")
-	if strings.Contains(branches, "feature") {
-		t.Fatalf("local branches = %q, want %q deleted", branches, "feature")
+	wantRef(t, local, "other-branch", newSHA)
+	if got := wt.Git(t, "status", "--porcelain"); got != "" {
+		t.Errorf("status = %q, want clean", got)
 	}
 }
 
-func TestSync_DefaultBranchIsFastForwardedAfterPruningCurrentBranch(t *testing.T) {
-	remote := gittest.NewBare(t)
-	peer := remote.Clone(t)
-	local := remote.Clone(t)
-
-	peer.CreateBranch(t, "feature")
-	peer.Push(t, "origin", "feature")
-	local.Git(t, "fetch", "origin")
-	local.Git(t, "checkout", "-b", "feature", "--track", "origin/feature")
-
-	// feature sorts before main, so it is pruned (switching to main) before main is updated.
-	peer.Push(t, "origin", "--delete", "feature")
-	pushFile(t, peer, "main", "f.txt")
-
-	local.Chdir(t)
-	if out, err := runSync(t, true); err != nil {
-		t.Fatalf("sync() error: %v\noutput: %s", err, out)
-	}
-
-	if _, err := os.Stat(filepath.Join(local.Dir, "f.txt")); err != nil {
-		t.Fatalf("f.txt missing after sync: %v", err)
-	}
-	if got := local.Git(t, "status", "--porcelain"); got != "" {
-		t.Fatalf("status = %q, want clean", got)
-	}
-}
-
-func TestSync_DeletedUpstreamUnmergedBranchWarnsAndKeeps(t *testing.T) {
-	remote := gittest.NewBare(t)
-	peer := remote.Clone(t)
-	local := remote.Clone(t)
-
-	peer.CreateBranch(t, "feature")
-	peer.Checkout(t, "feature")
-	featureSHA := peer.Commit(t, "feature work")
-	peer.Push(t, "origin", "feature")
-
-	local.Git(t, "fetch", "origin")
-	local.Git(t, "checkout", "-b", "feature", "--track", "origin/feature")
-	local.Checkout(t, "main")
-
-	peer.Push(t, "origin", "--delete", "feature")
-
-	local.Chdir(t)
-
-	out, err := runSync(t, true)
-	if err != nil {
-		t.Fatalf("sync() error: %v\noutput: %s", err, out)
-	}
-	if want := "warning: 'feature' was deleted on origin, but appears not merged into 'main'"; !strings.Contains(out, want) {
-		t.Fatalf("output = %q, want it to contain %q", out, want)
-	}
-
-	if got := local.Git(t, "rev-parse", "refs/heads/feature"); got != featureSHA {
-		t.Fatalf("local refs/heads/feature = %q, want unchanged %q", got, featureSHA)
-	}
-	if got := local.Git(t, "for-each-ref", "refs/remotes/origin/feature"); got != "" {
-		t.Fatalf("refs/remotes/origin/feature = %q, want pruned", got)
-	}
-}
-
-func TestSync_UntrackedBranchWithMatchingRemoteIsSynced(t *testing.T) {
-	remote := gittest.NewBare(t)
-	peer := remote.Clone(t)
-	local := remote.Clone(t)
-
-	peer.CreateBranch(t, "feature")
-	peer.Checkout(t, "feature")
-	newSHA := peer.Commit(t, "feature work")
-	peer.Push(t, "origin", "feature")
-
-	local.Git(t, "fetch", "origin")
-	// Untracked: branchToRemote is unset, forcing sync() to fall back to HasFile.
-	local.CreateBranch(t, "feature")
-
-	local.Chdir(t)
-
-	out, err := runSync(t, false)
-	if err != nil {
-		t.Fatalf("sync() error: %v\noutput: %s", err, out)
-	}
-	if want := "Updated branch feature"; !strings.Contains(out, want) {
-		t.Fatalf("output = %q, want it to contain %q", out, want)
-	}
-
-	if got := local.Git(t, "rev-parse", "refs/heads/feature"); got != newSHA {
-		t.Fatalf("local refs/heads/feature = %q, want %q", got, newSHA)
-	}
-}
-
-func TestSync_UntrackedBranchWithoutMatchingRemoteIsUntouched(t *testing.T) {
-	remote := gittest.NewBare(t)
-	local := remote.Clone(t)
-
-	local.CreateBranch(t, "solo")
-	wantSHA := local.Git(t, "rev-parse", "refs/heads/solo")
-
-	local.Chdir(t)
-
-	out, err := runSync(t, false)
-	if err != nil {
-		t.Fatalf("sync() error: %v\noutput: %s", err, out)
-	}
-	if out != "" {
-		t.Fatalf("output = %q, want none", out)
-	}
-
-	if got := local.Git(t, "rev-parse", "refs/heads/solo"); got != wantSHA {
-		t.Fatalf("local refs/heads/solo = %q, want unchanged %q", got, wantSHA)
-	}
-}
-
-func TestSync_ForceMovedTagIsIgnored(t *testing.T) {
-	remote := gittest.NewBare(t)
-	peer := remote.Clone(t)
-	local := remote.Clone(t)
-
-	// Reproduces the failure: fetch.pruneTags hard-fails on a moved tag.
-	local.Git(t, "config", "fetch.pruneTags", "true")
-
-	peer.Git(t, "tag", "nightly")
-	peer.Push(t, "origin", "nightly")
-
-	// Cache the tag locally at its original commit.
-	local.Git(t, "fetch", "origin", "tag", "nightly")
-
-	// Force-move the tag upstream, as a rolling release tag would.
-	newSHA := peer.Commit(t, "new nightly commit")
-	peer.Push(t, "origin", "main")
-	peer.Git(t, "tag", "-f", "nightly")
-	peer.Push(t, "origin", "nightly", "--force")
-
-	local.Chdir(t)
-
-	if out, err := runSync(t, false); err != nil {
-		t.Fatalf("sync() error: %v, want nil (force-moved tags should not fail sync)\noutput: %s", err, out)
-	}
-
-	if got := local.Git(t, "rev-parse", "refs/remotes/origin/main"); got != newSHA {
-		t.Fatalf("local refs/remotes/origin/main = %q, want %q", got, newSHA)
-	}
-}
-
-func TestSync_UnpushedCommitsWarnsAndKeeps(t *testing.T) {
-	remote := gittest.NewBare(t)
-	local := remote.Clone(t)
-
-	local.CreateBranch(t, "feature")
-	local.Checkout(t, "feature")
-	local.Push(t, "-u", "origin", "feature")
-
-	unpushedSHA := local.Commit(t, "local only work")
-
-	local.Chdir(t)
-
-	out, err := runSync(t, false)
-	if err != nil {
-		t.Fatalf("sync() error: %v\noutput: %s", err, out)
-	}
-	if want := "warning: 'feature' seems to contain unpushed commits"; !strings.Contains(out, want) {
-		t.Fatalf("output = %q, want it to contain %q", out, want)
-	}
-
-	if got := local.Git(t, "rev-parse", "refs/heads/feature"); got != unpushedSHA {
-		t.Fatalf("local refs/heads/feature = %q, want unchanged %q", got, unpushedSHA)
-	}
-}
-
-func TestSync_DivergedBranchWarnsAndKeeps(t *testing.T) {
-	remote := gittest.NewBare(t)
-	peer := remote.Clone(t)
-	local := remote.Clone(t)
-
-	peer.CreateBranch(t, "feature")
-	peer.Push(t, "origin", "feature")
-
-	local.Git(t, "fetch", "origin")
-	local.Git(t, "checkout", "-b", "feature", "--track", "origin/feature")
-	localSHA := local.Commit(t, "local work")
-
-	peer.Checkout(t, "feature")
-	peer.Commit(t, "remote work")
-	peer.Push(t, "origin", "feature")
-
-	local.Chdir(t)
-
-	out, err := runSync(t, false)
-	if err != nil {
-		t.Fatalf("sync() error: %v\noutput: %s", err, out)
-	}
-	if want := "warning: 'feature' seems to contain unpushed commits"; !strings.Contains(out, want) {
-		t.Fatalf("output = %q, want it to contain %q", out, want)
-	}
-
-	if got := local.Git(t, "rev-parse", "refs/heads/feature"); got != localSHA {
-		t.Fatalf("local refs/heads/feature = %q, want unchanged %q", got, localSHA)
-	}
-	if got := local.Git(t, "rev-parse", "--abbrev-ref", "HEAD"); got != "feature" {
-		t.Fatalf("current branch = %q, want %q", got, "feature")
-	}
-}
-
-func TestSync_DeletedUpstreamUnmergedCurrentBranchStays(t *testing.T) {
-	remote := gittest.NewBare(t)
-	peer := remote.Clone(t)
-	local := remote.Clone(t)
-
-	local.CreateBranch(t, "feature")
-	local.Checkout(t, "feature")
-	featureSHA := local.Commit(t, "feature work")
-	local.Push(t, "-u", "origin", "feature")
-
-	peer.Git(t, "fetch", "origin")
-	peer.Push(t, "origin", "--delete", "feature")
-
-	local.Chdir(t)
-
-	out, err := runSync(t, true)
-	if err != nil {
-		t.Fatalf("sync() error: %v\noutput: %s", err, out)
-	}
-	if want := "warning: 'feature' was deleted on origin, but appears not merged into 'main'"; !strings.Contains(out, want) {
-		t.Fatalf("output = %q, want it to contain %q", out, want)
-	}
-
-	if got := local.Git(t, "rev-parse", "--abbrev-ref", "HEAD"); got != "feature" {
-		t.Fatalf("current branch = %q, want %q (should not switch away from unmerged work)", got, "feature")
-	}
-	if got := local.Git(t, "rev-parse", "refs/heads/feature"); got != featureSHA {
-		t.Fatalf("local refs/heads/feature = %q, want unchanged %q", got, featureSHA)
-	}
-}
-
-func TestSync_MultipleBranchesAreHandledIndependently(t *testing.T) {
-	remote := gittest.NewBare(t)
-	peer := remote.Clone(t)
-	local := remote.Clone(t)
-
-	peer.CreateBranch(t, "behind")
-	peer.CreateBranch(t, "merged")
-	peer.CreateBranch(t, "ahead")
-	peer.Push(t, "origin", "behind")
-	peer.Push(t, "origin", "merged")
-	peer.Push(t, "origin", "ahead")
-
-	local.Git(t, "fetch", "origin")
-	local.Git(t, "branch", "--track", "behind", "origin/behind")
-	local.Git(t, "branch", "--track", "merged", "origin/merged")
-	local.Git(t, "branch", "--track", "ahead", "origin/ahead")
-	local.CreateBranch(t, "solo")
-	soloSHA := local.Git(t, "rev-parse", "refs/heads/solo")
-
-	local.Checkout(t, "ahead")
-	aheadSHA := local.Commit(t, "unpushed")
-	local.Checkout(t, "main")
-
-	peer.Checkout(t, "behind")
-	behindSHA := peer.Commit(t, "behind more")
-	peer.Push(t, "origin", "behind")
-	peer.Push(t, "origin", "--delete", "merged")
-
-	local.Chdir(t)
-
-	out, err := runSync(t, true)
-	if err != nil {
-		t.Fatalf("sync() error: %v\noutput: %s", err, out)
-	}
-	if want := "Updated branch behind"; !strings.Contains(out, want) {
-		t.Fatalf("output = %q, want it to contain %q", out, want)
-	}
-	if want := "Deleted branch merged"; !strings.Contains(out, want) {
-		t.Fatalf("output = %q, want it to contain %q", out, want)
-	}
-	if want := "warning: 'ahead' seems to contain unpushed commits"; !strings.Contains(out, want) {
-		t.Fatalf("output = %q, want it to contain %q", out, want)
-	}
-
-	if got := local.Git(t, "rev-parse", "refs/heads/behind"); got != behindSHA {
-		t.Fatalf("local refs/heads/behind = %q, want %q", got, behindSHA)
-	}
-	if got := local.Git(t, "for-each-ref", "refs/heads/merged"); got != "" {
-		t.Fatalf("local refs/heads/merged = %q, want deleted", got)
-	}
-	if got := local.Git(t, "rev-parse", "refs/heads/ahead"); got != aheadSHA {
-		t.Fatalf("local refs/heads/ahead = %q, want unchanged %q", got, aheadSHA)
-	}
-	if got := local.Git(t, "rev-parse", "refs/heads/solo"); got != soloSHA {
-		t.Fatalf("local refs/heads/solo = %q, want unchanged %q", got, soloSHA)
-	}
-}
-
-func TestSync_NotAGitRepository(t *testing.T) {
-	gittest.NewBare(t) // isolates the git environment
-	t.Chdir(t.TempDir())
-
-	out, err := runSync(t, false)
-	if err == nil || !strings.Contains(err.Error(), "not a git repository") {
-		t.Fatalf("sync() error = %v, want %q\noutput: %s", err, "not a git repository", out)
-	}
-}
-
-func TestSync_NoRemoteFails(t *testing.T) {
-	remote := gittest.NewBare(t)
-	local := remote.Clone(t)
-	local.Git(t, "remote", "remove", "origin")
-
-	wantSHA := local.Git(t, "rev-parse", "refs/heads/main")
-	local.Chdir(t)
-
-	if out, err := runSync(t, false); err == nil {
-		t.Fatalf("sync() error = nil, want error for repo without a remote\noutput: %s", out)
-	}
-	if got := local.Git(t, "rev-parse", "refs/heads/main"); got != wantSHA {
-		t.Fatalf("local refs/heads/main = %q, want unchanged %q", got, wantSHA)
-	}
-}
-
-func TestSync_FetchFailureReturnsErrorAndKeepsBranches(t *testing.T) {
-	remote := gittest.NewBare(t)
-	peer := remote.Clone(t)
-	local := remote.Clone(t)
-
-	peer.Commit(t, "main more")
-	peer.Push(t, "origin", "main")
-
-	wantSHA := local.Git(t, "rev-parse", "refs/heads/main")
-	local.Git(t, "remote", "set-url", "origin", local.Dir+"/does-not-exist")
-	local.Chdir(t)
-
-	if out, err := runSync(t, false); err == nil {
-		t.Fatalf("sync() error = nil, want fetch error\noutput: %s", out)
-	}
-	if got := local.Git(t, "rev-parse", "refs/heads/main"); got != wantSHA {
-		t.Fatalf("local refs/heads/main = %q, want unchanged %q", got, wantSHA)
-	}
-}
-
-func TestSync_DeletedUpstreamWithoutPruneKeepsBranch(t *testing.T) {
-	remote := gittest.NewBare(t)
-	peer := remote.Clone(t)
-	local := remote.Clone(t)
-
-	peer.CreateBranch(t, "feature")
-	peer.Push(t, "origin", "feature")
-	local.Git(t, "fetch", "origin")
-	local.Git(t, "branch", "--track", "feature", "origin/feature")
-	peer.Push(t, "origin", "--delete", "feature")
-
-	local.Chdir(t)
-
-	out, err := runSync(t, false)
-	if err != nil || strings.Contains(out, "Deleted") {
-		t.Fatalf("sync() = %v, output %q; want no deletion", err, out)
-	}
-	if want := "'feature' was deleted on origin"; !strings.Contains(out, want) {
-		t.Fatalf("output = %q, want a warning containing %q", out, want)
-	}
-	if got := local.Git(t, "for-each-ref", "refs/heads/feature"); got == "" {
-		t.Fatal("refs/heads/feature deleted without --prune")
-	}
-}
-
-func TestSync_DeletedUpstreamSquashOrRebaseMergedBranchIsDeleted(t *testing.T) {
-	for _, mode := range []string{"squash", "rebase"} {
-		t.Run(mode, func(t *testing.T) {
-			remote := gittest.NewBare(t)
-			peer := remote.Clone(t)
-			local := remote.Clone(t)
-
-			peer.CreateBranch(t, "feature")
-			peer.Checkout(t, "feature")
-			peer.Commit(t, "one")
-			peer.Commit(t, "two")
-			peer.Push(t, "origin", "feature")
-			local.Git(t, "fetch", "origin")
-			local.Git(t, "branch", "--track", "feature", "origin/feature")
-
-			// Land the work on main without a merge commit, then diverge main.
-			peer.Checkout(t, "main")
-			if mode == "squash" {
-				peer.Git(t, "merge", "--squash", "feature")
-				peer.Git(t, "commit", "-m", "squashed")
-			} else {
-				peer.Git(t, "cherry-pick", "feature~1", "feature")
-			}
-			peer.Commit(t, "later")
-			peer.Push(t, "origin", "main")
-			peer.Push(t, "origin", "--delete", "feature")
-
-			local.Chdir(t)
-
-			out, err := runSync(t, true)
-			if err != nil || !strings.Contains(out, "Deleted branch feature") {
-				t.Fatalf("sync() = %v, output %q; want feature deleted", err, out)
-			}
-		})
-	}
-}
-
-func TestSync_PruneKeepsBranchWithWorkOnlyInMergeCommit(t *testing.T) {
-	remote := gittest.NewBare(t)
-	peer := remote.Clone(t)
-	local := remote.Clone(t)
-
-	peer.CreateBranch(t, "feature")
-	peer.Checkout(t, "feature")
-	peer.Commit(t, "one")
-	peer.Checkout(t, "main")
-	peer.Commit(t, "other")
-	peer.Push(t, "origin", "main")
-
-	// Merge main into feature with extra work that exists only in the merge commit.
-	peer.Checkout(t, "feature")
-	peer.Git(t, "merge", "--no-ff", "--no-commit", "main")
-	writeFile(t, peer.Dir, "evil.txt", "only here")
-	peer.Git(t, "add", "evil.txt")
-	peer.Git(t, "commit", "-m", "merge main")
-	peer.Push(t, "origin", "feature")
-
-	local.Git(t, "fetch", "origin")
-	local.Git(t, "branch", "--track", "feature", "origin/feature")
-
-	// Land only the first commit on main, then delete the remote branch.
-	peer.Checkout(t, "main")
-	peer.Git(t, "cherry-pick", "feature^1")
-	peer.Push(t, "origin", "main")
-	peer.Push(t, "origin", "--delete", "feature")
-
-	local.Chdir(t)
-
-	out, err := runSync(t, true)
-	if err != nil {
-		t.Fatalf("sync() error: %v\noutput: %s", err, out)
-	}
-	if got := local.Git(t, "for-each-ref", "refs/heads/feature"); got == "" {
-		t.Fatalf("feature deleted although evil.txt never reached main\noutput: %s", out)
-	}
-}
-
-func TestSync_PruneKeepsBranchWhoseCommitsNetToNothing(t *testing.T) {
-	remote := gittest.NewBare(t)
-	peer := remote.Clone(t)
-	local := remote.Clone(t)
-
-	peer.CreateBranch(t, "feature")
-	peer.Checkout(t, "feature")
-	peer.Commit(t, "add")
-	peer.Git(t, "revert", "--no-edit", "HEAD")
-	peer.Push(t, "origin", "feature")
-
-	local.Git(t, "fetch", "origin")
-	local.Git(t, "branch", "--track", "feature", "origin/feature")
-	peer.Push(t, "origin", "--delete", "feature")
-
-	local.Chdir(t)
-
-	out, err := runSync(t, true)
-	if err != nil {
-		t.Fatalf("sync() error: %v\noutput: %s", err, out)
-	}
-	if got := local.Git(t, "for-each-ref", "refs/heads/feature"); got == "" {
-		t.Fatalf("feature deleted although none of its commits are on main\noutput: %s", out)
-	}
-}
-
-func TestSync_PruneDeletesSquashMergedBranchEditedLaterOnMain(t *testing.T) {
-	remote := gittest.NewBare(t)
-	peer := remote.Clone(t)
-	local := remote.Clone(t)
-
-	peer.CreateBranch(t, "feature")
-	peer.Checkout(t, "feature")
-	peer.Commit(t, "a.txt")
-	peer.Commit(t, "b.txt")
-	peer.Push(t, "origin", "feature")
-	local.Git(t, "fetch", "origin")
-	local.Git(t, "branch", "--track", "feature", "origin/feature")
-
-	peer.Checkout(t, "main")
-	peer.Git(t, "merge", "--squash", "feature")
-	peer.Git(t, "commit", "-m", "squashed")
-
-	// A later commit on main touches the same file the squash added.
-	writeFile(t, peer.Dir, "a.txt", "edited later")
-	peer.Git(t, "commit", "-am", "edit a.txt")
-	peer.Push(t, "origin", "main")
-	peer.Push(t, "origin", "--delete", "feature")
-
-	local.Chdir(t)
-
-	out, err := runSync(t, true)
-	if err != nil || !strings.Contains(out, "Deleted branch feature") {
-		t.Fatalf("sync() = %v, output %q; want feature deleted", err, out)
-	}
-}
-
-func TestSync_PruneKeepsBranchWithDifferentWhitespaceEditOnMain(t *testing.T) {
-	remote := gittest.NewBare(t)
-	peer := remote.Clone(t)
-	writeFile(t, peer.Dir, "p.py", "if x:\n    y = 1\n")
-	peer.Git(t, "add", "p.py")
-	peer.Git(t, "commit", "-m", "base")
-	peer.Push(t, "origin", "main")
-	local := remote.Clone(t)
-
-	// feature and main indent the same line differently: only whitespace apart.
-	peer.CreateBranch(t, "feature")
-	peer.Checkout(t, "feature")
-	writeFile(t, peer.Dir, "p.py", "if x:\n        y = 1\n")
-	peer.Git(t, "commit", "-am", "indent 8")
-	peer.Push(t, "origin", "feature")
-	local.Git(t, "fetch", "origin")
-	local.Git(t, "branch", "--track", "feature", "origin/feature")
-
-	peer.Checkout(t, "main")
-	writeFile(t, peer.Dir, "p.py", "if x:\n  y = 1\n")
-	peer.Git(t, "commit", "-am", "indent 2")
-	peer.Push(t, "origin", "main")
-	peer.Push(t, "origin", "--delete", "feature")
-
-	local.Chdir(t)
-
-	out, err := runSync(t, true)
-	if err != nil {
-		t.Fatalf("sync() error: %v\noutput: %s", err, out)
-	}
-	if got := local.Git(t, "for-each-ref", "refs/heads/feature"); got == "" {
-		t.Fatalf("feature deleted although its edit never reached main\noutput: %s", out)
-	}
-}
-
-func TestSync_PruneIgnoresMergeDrivers(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		inRepo  bool // committed .gitattributes, or $GIT_DIR/info/attributes
-		attribs string
+func TestSync_PruneKeepsBranchHeldByWorktree(t *testing.T) {
+	const heldWarning = "warning: 'feature' was deleted on origin, but is checked out in"
+	tests := []struct {
+		name  string
+		setup func(t *testing.T, local, work *gittest.Repo) (from *gittest.Repo)
+		want  string
 	}{
-		{"gitattributes", true, ".gitattributes"},
-		{"info attributes", false, ".git/info/attributes"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			remote := gittest.NewBare(t)
-			peer := remote.Clone(t)
-			if tc.inRepo {
-				writeFile(t, peer.Dir, tc.attribs, "CHANGELOG merge=ours\n")
-			}
-			writeFile(t, peer.Dir, "CHANGELOG", "base\n")
-			peer.Git(t, "add", ".")
-			peer.Git(t, "commit", "-m", "base")
-			peer.Push(t, "origin", "main")
-			local := remote.Clone(t)
-			local.Git(t, "config", "merge.ours.driver", "true")
-			if !tc.inRepo {
-				writeFile(t, local.Dir, tc.attribs, "CHANGELOG merge=ours\n")
-			}
-
-			peer.CreateBranch(t, "feature")
-			peer.Checkout(t, "feature")
-			writeFile(t, peer.Dir, "CHANGELOG", "feature entry\n")
-			peer.Git(t, "commit", "-am", "feature")
-			peer.Push(t, "origin", "feature")
-			local.Git(t, "fetch", "origin")
-			local.Git(t, "branch", "--track", "feature", "origin/feature")
-
-			peer.Checkout(t, "main")
-			writeFile(t, peer.Dir, "CHANGELOG", "main entry\n")
-			peer.Git(t, "commit", "-am", "main")
-			peer.Push(t, "origin", "main")
+		{"current in linked worktree with default branch held by primary", func(t *testing.T, _, work *gittest.Repo) *gittest.Repo {
+			work.Checkout(t, "feature")
+			return work
+		}, "warning: 'feature' was deleted on origin, but 'main' is checked out in"},
+		{"checked out in another worktree", func(t *testing.T, local, work *gittest.Repo) *gittest.Repo {
+			local.Checkout(t, "feature")
+			return work
+		}, heldWarning},
+		{"checked out in current and another worktree", func(t *testing.T, local, _ *gittest.Repo) *gittest.Repo {
+			local.Checkout(t, "feature")
+			addWorktree(t, local, "feature")
+			return local
+		}, heldWarning},
+		{"mid-rebase in current worktree", func(t *testing.T, local, _ *gittest.Repo) *gittest.Repo {
+			local.Checkout(t, "feature")
+			local.Commit(t, "feature work")
+			stopRebase(t, local)
+			// Make feature eligible for pruning except for the paused rebase.
+			local.Git(t, "push", "origin", "refs/heads/feature:refs/heads/main")
+			return local
+		}, heldWarning},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			local, peer, work := worktreeSetup(t)
+			publish(t, peer, local, "feature")
+			from := tt.setup(t, local, work)
+			featureSHA := refSHA(t, local, "feature")
 			peer.Push(t, "origin", "--delete", "feature")
 
-			local.Chdir(t)
+			from.Chdir(t)
+			out := mustSync(t, withPrune)
 
-			out, err := runSync(t, true)
-			if err != nil {
-				t.Fatalf("sync() error: %v\noutput: %s", err, out)
-			}
-			if got := local.Git(t, "for-each-ref", "refs/heads/feature"); got == "" {
-				t.Fatalf("feature deleted because a merge driver hid its conflict\noutput: %s", out)
-			}
+			wantOutput(t, out, tt.want)
+			wantRef(t, local, "feature", featureSHA)
 		})
-	}
-}
-
-func TestSync_PruneKeepsBranchWhoseChangeLandedAtAnotherLocationOnMain(t *testing.T) {
-	// A merge attribute stops the merge-tree check, so only patch-ids are left to
-	// decide: they must not delete the branch then either.
-	for name, attrs := range map[string]string{
-		"no attributes":   "",
-		"merge attribute": "other merge=ours\n",
-	} {
-		t.Run(name, func(t *testing.T) {
-			remote := gittest.NewBare(t)
-			peer := remote.Clone(t)
-			// Two identical stanzas, so the same insert fits in either place.
-			writeFile(t, peer.Dir, "f", "a\nb\nc\nd\ne\nf\nX\na\nb\nc\nd\ne\nf\n")
-			peer.Git(t, "add", "f")
-			peer.Git(t, "commit", "-m", "base")
-			peer.Push(t, "origin", "main")
-			local := remote.Clone(t)
-			if attrs != "" {
-				writeFile(t, local.Dir, ".git/info/attributes", attrs)
-			}
-
-			peer.CreateBranch(t, "feature")
-			peer.Checkout(t, "feature")
-			writeFile(t, peer.Dir, "f", "a\nb\nc\nNEW\nd\ne\nf\nX\na\nb\nc\nd\ne\nf\n")
-			peer.Git(t, "commit", "-am", "insert in first stanza")
-			peer.Push(t, "origin", "feature")
-			local.Git(t, "fetch", "origin")
-			local.Git(t, "branch", "--track", "feature", "origin/feature")
-
-			// Same patch, other location: patch-id can't tell them apart.
-			peer.Checkout(t, "main")
-			writeFile(t, peer.Dir, "f", "a\nb\nc\nd\ne\nf\nX\na\nb\nc\nNEW\nd\ne\nf\n")
-			peer.Git(t, "commit", "-am", "insert in second stanza")
-			peer.Push(t, "origin", "main")
-			peer.Push(t, "origin", "--delete", "feature")
-
-			local.Chdir(t)
-
-			out, err := runSync(t, true)
-			if err != nil {
-				t.Fatalf("sync() error: %v\noutput: %s", err, out)
-			}
-			if got := local.Git(t, "for-each-ref", "refs/heads/feature"); got == "" {
-				t.Fatalf("feature deleted although its insert is not where main has it\noutput: %s", out)
-			}
-		})
-	}
-}
-
-func TestSync_PruneRebasedBranchWithConflictingEdit(t *testing.T) {
-	for name, tc := range map[string]struct {
-		pick        []string
-		wantDeleted bool
-	}{
-		"all commits landed":  {pick: []string{"feature~1", "feature"}, wantDeleted: true},
-		"first commit landed": {pick: []string{"feature~1"}, wantDeleted: false},
-	} {
-		t.Run(name, func(t *testing.T) {
-			remote := gittest.NewBare(t)
-			peer := remote.Clone(t)
-			writeFile(t, peer.Dir, "f", "1\n2\n3\n")
-			peer.Git(t, "add", "f")
-			peer.Git(t, "commit", "-m", "base")
-			peer.Push(t, "origin", "main")
-			local := remote.Clone(t)
-
-			peer.CreateBranch(t, "feature")
-			peer.Checkout(t, "feature")
-			writeFile(t, peer.Dir, "f", "ONE\n2\n3\n")
-			peer.Git(t, "commit", "-am", "one")
-			peer.Commit(t, "g.txt")
-			peer.Push(t, "origin", "feature")
-			local.Git(t, "fetch", "origin")
-			local.Git(t, "branch", "--track", "feature", "origin/feature")
-
-			// Rebase-merge, then edit the same line on main so merging feature conflicts.
-			peer.Checkout(t, "main")
-			peer.Git(t, slices.Concat([]string{"cherry-pick"}, tc.pick)...)
-			writeFile(t, peer.Dir, "f", "UNO\n2\n3\n")
-			peer.Git(t, "commit", "-am", "edit the same line")
-			peer.Push(t, "origin", "main")
-			peer.Push(t, "origin", "--delete", "feature")
-
-			local.Chdir(t)
-
-			out, err := runSync(t, true)
-			if err != nil {
-				t.Fatalf("sync() error: %v\noutput: %s", err, out)
-			}
-			if deleted := local.Git(t, "for-each-ref", "refs/heads/feature") == ""; deleted != tc.wantDeleted {
-				t.Fatalf("feature deleted = %v, want %v\noutput: %s", deleted, tc.wantDeleted, out)
-			}
-		})
-	}
-}
-
-func TestSync_PruneKeepsBranchWithRemoteButNoUpstream(t *testing.T) {
-	remote := gittest.NewBare(t)
-	local := remote.Clone(t)
-
-	// branch.feature.remote is set but there is no branch.feature.merge, so it
-	// never had an upstream to lose.
-	local.CreateBranch(t, "feature")
-	local.Git(t, "config", "branch.feature.remote", "origin")
-	local.Chdir(t)
-
-	out, err := runSync(t, true)
-	if err != nil {
-		t.Fatalf("sync() error: %v\noutput: %s", err, out)
-	}
-	if got := local.Git(t, "for-each-ref", "refs/heads/feature"); got == "" {
-		t.Fatalf("feature deleted although it never had an upstream\noutput: %s", out)
-	}
-}
-
-// Only the merge-tree check can recognise this: main's squash commit also holds
-// an unrelated edit, so no patch matches the branch's.
-func TestSync_PruneDeletesSquashMergedWithExtraEditsOnMain(t *testing.T) {
-	remote := gittest.NewBare(t)
-	peer := remote.Clone(t)
-	local := remote.Clone(t)
-
-	peer.CreateBranch(t, "feature")
-	peer.Checkout(t, "feature")
-	peer.Commit(t, "a.txt")
-	peer.Commit(t, "b.txt")
-	peer.Push(t, "origin", "feature")
-	local.Git(t, "fetch", "origin")
-	local.Git(t, "branch", "--track", "feature", "origin/feature")
-
-	peer.Checkout(t, "main")
-	peer.Git(t, "merge", "--squash", "feature")
-	writeFile(t, peer.Dir, "extra.txt", "edited while merging")
-	peer.Git(t, "add", "extra.txt")
-	peer.Git(t, "commit", "-m", "squashed with extras")
-	peer.Push(t, "origin", "main")
-	peer.Push(t, "origin", "--delete", "feature")
-
-	local.Chdir(t)
-
-	out, err := runSync(t, true)
-	if err != nil || !strings.Contains(out, "Deleted branch feature") {
-		t.Fatalf("sync() = %v, output %q; want feature deleted", err, out)
 	}
 }
 
@@ -1111,22 +940,26 @@ func TestProcessArgs(t *testing.T) {
 		wantStdout string
 		wantErr    string
 	}{
-		"no args":            {},
-		"prune":              {args: []string{"--prune"}, want: options{prune: true}},
-		"prune before --":    {args: []string{"--prune", "--"}, want: options{prune: true}},
-		"help":               {args: []string{"-h"}, want: options{done: true}, wantStdout: usage + "\n"},
-		"long help":          {args: []string{"--help"}, want: options{done: true}, wantStdout: usage + "\n"},
-		"version":            {args: []string{"--version"}, want: options{done: true}, wantStdout: "git-sync dev\n"},
-		"short version":      {args: []string{"-v"}, want: options{done: true}, wantStdout: "git-sync dev\n"},
-		"help wins":          {args: []string{"--bogus", "-h", "-v"}, want: options{done: true}, wantStdout: usage + "\n"},
-		"help after --":      {args: []string{"--", "-h"}, wantErr: `too many arguments: "-h"`},
-		"unknown long":       {args: []string{"--bogus"}, wantErr: `unknown option "--bogus"`},
-		"unknown short":      {args: []string{"-x"}, wantErr: `unknown option "-x"`},
-		"-- alone":           {args: []string{"--"}},
-		"-- with dash path":  {args: []string{"--", "-foo"}, wantErr: `too many arguments: "-foo"`},
-		"too many arguments": {args: []string{"origin"}, wantErr: `too many arguments: "origin"`},
+		"no args":             {want: options{autostash: autostashUnset}},
+		"autostash":           {args: []string{"--autostash"}, want: options{autostash: autostashOn}},
+		"no autostash":        {args: []string{"--no-autostash"}, want: options{autostash: autostashOff}},
+		"last flag disables":  {args: []string{"--autostash", "--no-autostash"}, want: options{autostash: autostashOff}},
+		"last flag enables":   {args: []string{"--no-autostash", "--autostash"}, want: options{autostash: autostashOn}},
+		"prune":               {args: []string{"--prune"}, want: options{prune: true}},
+		"autostash and prune": {args: []string{"--autostash", "--prune"}, want: options{autostash: autostashOn, prune: true}},
+		"flag before --":      {args: []string{"--autostash", "--"}, want: options{autostash: autostashOn}},
+		"flag after --":       {args: []string{"--", "--autostash"}, wantErr: `too many arguments: "--autostash"`},
+		"help":                {args: []string{"-h"}, want: options{done: true}, wantStdout: usage + "\n"},
+		"long help":           {args: []string{"--help"}, want: options{done: true}, wantStdout: usage + "\n"},
+		"version":             {args: []string{"--version"}, want: options{done: true}, wantStdout: "git-sync dev\n"},
+		"short version":       {args: []string{"-v"}, want: options{done: true}, wantStdout: "git-sync dev\n"},
+		"help wins":           {args: []string{"--bogus", "--autostash", "-h", "-v"}, want: options{done: true}, wantStdout: usage + "\n"},
+		"help after --":       {args: []string{"--", "-h"}, wantErr: `too many arguments: "-h"`},
+		"unknown long":        {args: []string{"--bogus"}, wantErr: `unknown option "--bogus"`},
+		"unknown short":       {args: []string{"-x"}, wantErr: `unknown option "-x"`},
+		"-- alone":            {args: []string{"--"}},
+		"too many arguments":  {args: []string{"origin"}, wantErr: `too many arguments: "origin"`},
 	}
-
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			var out strings.Builder
@@ -1146,165 +979,5 @@ func TestProcessArgs(t *testing.T) {
 				t.Errorf("error missing usage text: %v", err)
 			}
 		})
-	}
-}
-
-// addWorktree adds a linked worktree on branch, even if it is already checked out elsewhere.
-func addWorktree(t *testing.T, repo *gittest.Repo, branch string) *gittest.Repo {
-	t.Helper()
-	dir := filepath.Join(t.TempDir(), "extra")
-	repo.Git(t, "worktree", "add", "--force", dir, branch)
-	return &gittest.Repo{Dir: dir}
-}
-
-func TestSync_BranchCheckedOutInSeveralWorktreesIsNotUpdated(t *testing.T) {
-	local, peer, work := worktreeSetup(t)
-	oldMain := local.Git(t, "rev-parse", "refs/heads/main")
-	addWorktree(t, local, "main")
-	pushFile(t, peer, "main", "f.txt")
-
-	work.Chdir(t)
-	out, err := runSync(t, false)
-	if err != nil {
-		t.Fatalf("sync() error: %v\noutput: %s", err, out)
-	}
-	if want := "warning: 'main' is checked out in several worktrees"; !strings.Contains(out, want) {
-		t.Fatalf("output = %q, want it to contain %q", out, want)
-	}
-	if got := local.Git(t, "rev-parse", "refs/heads/main"); got != oldMain {
-		t.Fatalf("main = %q, want unchanged %q", got, oldMain)
-	}
-}
-
-func TestSync_WorktreePathWithNewlineIsUpdated(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Windows paths cannot contain a newline")
-	}
-	local, peer, _ := worktreeSetup(t)
-	dir := filepath.Join(t.TempDir(), "a\nb")
-	local.Git(t, "worktree", "add", dir, "other-branch")
-	pushFile(t, peer, "other-branch", "f.txt")
-
-	local.Chdir(t)
-	if out, err := runSync(t, false); err != nil {
-		t.Fatalf("sync() error: %v\noutput: %s", err, out)
-	}
-
-	if got := (&gittest.Repo{Dir: dir}).Git(t, "status", "--porcelain"); got != "" {
-		t.Errorf("status = %q, want clean", got)
-	}
-	if _, err := os.Stat(filepath.Join(dir, "f.txt")); err != nil {
-		t.Errorf("f.txt missing from worktree: %v", err)
-	}
-}
-
-// stopRebase starts an interactive rebase onto main in repo and stops it at the first commit.
-func stopRebase(t *testing.T, repo *gittest.Repo) {
-	t.Helper()
-	repo.Git(t, "-c", "sequence.editor=sed -i.bak s/^pick/edit/", "rebase", "-i", "main")
-	if _, err := os.Stat(repo.Git(t, "rev-parse", "--path-format=absolute", "--git-path", "rebase-merge")); err != nil {
-		t.Fatalf("rebase did not stop: %v", err)
-	}
-}
-
-func TestSync_MidRebaseWorktreeIsLeftAlone(t *testing.T) {
-	local, peer, _ := worktreeSetup(t)
-	pushFile(t, peer, "other-branch", "f.txt")
-	local.Git(t, "fetch", "origin")
-	local.Git(t, "branch", "-f", "other-branch", "origin/other-branch")
-	local.Commit(t, "main moves on")
-
-	rb := &gittest.Repo{Dir: filepath.Join(t.TempDir(), "rb")}
-	local.Git(t, "worktree", "add", rb.Dir, "other-branch")
-	stopRebase(t, rb)
-	oldOther := local.Git(t, "rev-parse", "refs/heads/other-branch")
-
-	pushFile(t, peer, "other-branch", "g.txt")
-
-	local.Chdir(t)
-	out, err := runSync(t, false)
-	if err != nil {
-		t.Fatalf("sync() error: %v\noutput: %s", err, out)
-	}
-	if want := "warning: 'other-branch' not updated: "; !strings.Contains(out, want) {
-		t.Fatalf("output = %q, want it to contain %q", out, want)
-	}
-	if got := local.Git(t, "rev-parse", "refs/heads/other-branch"); got != oldOther {
-		t.Fatalf("other-branch = %q, want unchanged %q", got, oldOther)
-	}
-	if got := rb.Git(t, "status", "--porcelain"); got != "" {
-		t.Errorf("rebasing worktree status = %q, want clean", got)
-	}
-	if _, err := os.Stat(filepath.Join(rb.Dir, "g.txt")); err == nil {
-		t.Error("g.txt appeared in the rebasing worktree")
-	}
-}
-
-func TestSync_DeletedBranchMidRebaseInCurrentWorktreeIsKept(t *testing.T) {
-	local, peer, _ := worktreeSetup(t)
-	peer.CreateBranch(t, "feature")
-	peer.Push(t, "origin", "feature")
-	local.Git(t, "fetch", "origin")
-	local.Git(t, "checkout", "-b", "feature", "--track", "origin/feature")
-	local.Commit(t, "feature work")
-	stopRebase(t, local)
-	// Merge feature into main while the rebase is stopped, so only the mid-rebase guard keeps it.
-	local.Git(t, "push", "origin", "refs/heads/feature:refs/heads/main")
-	peer.Push(t, "origin", "--delete", "feature")
-
-	local.Chdir(t)
-	out, err := runSync(t, true)
-	if err != nil {
-		t.Fatalf("sync() error: %v\noutput: %s", err, out)
-	}
-	if want := "warning: 'feature' was deleted on origin, but is checked out in"; !strings.Contains(out, want) {
-		t.Fatalf("output = %q, want it to contain %q", out, want)
-	}
-	if got := local.Git(t, "for-each-ref", "refs/heads/feature"); got == "" {
-		t.Fatal("feature was deleted, want it kept")
-	}
-}
-
-func TestSync_DeletedBranchHeldByCurrentAndOtherWorktreeIsKept(t *testing.T) {
-	local, peer, _ := worktreeSetup(t)
-	peer.CreateBranch(t, "feature")
-	peer.Push(t, "origin", "feature")
-	local.Git(t, "fetch", "origin")
-	local.Git(t, "checkout", "-b", "feature", "--track", "origin/feature")
-	addWorktree(t, local, "feature")
-	peer.Push(t, "origin", "--delete", "feature")
-
-	local.Chdir(t)
-	out, err := runSync(t, true)
-	if err != nil {
-		t.Fatalf("sync() error: %v\noutput: %s", err, out)
-	}
-	if want := "warning: 'feature' was deleted on origin, but is checked out in"; !strings.Contains(out, want) {
-		t.Fatalf("output = %q, want it to contain %q", out, want)
-	}
-	if got := local.Git(t, "for-each-ref", "refs/heads/feature"); got == "" {
-		t.Fatal("feature was deleted, want it kept")
-	}
-}
-
-func TestSync_NoTrackingConfigAtAll(t *testing.T) {
-	remote := gittest.NewBare(t)
-	local := remote.Clone(t)
-	peer := remote.Clone(t)
-
-	local.Git(t, "config", "--unset", "branch.main.remote")
-	local.Git(t, "config", "--unset", "branch.main.merge")
-
-	peer.Commit(t, "main more")
-	peer.Push(t, "origin", "main")
-	newSHA := peer.Git(t, "rev-parse", "HEAD")
-
-	local.Chdir(t)
-	if out, err := runSync(t, false); err != nil {
-		t.Fatalf("sync() error: %v\noutput: %s", err, out)
-	}
-
-	if got := local.Git(t, "rev-parse", "refs/heads/main"); got != newSHA {
-		t.Fatalf("main = %q, want %q", got, newSHA)
 	}
 }

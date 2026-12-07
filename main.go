@@ -26,14 +26,15 @@ const usage = `Usage: git-sync [options]
 Update all local branches from their remotes.
 
 Options:
-      --prune    Delete merged branches whose upstream is gone
-  -h, --help     Show this help message
-  -v, --version  Show version`
+      --[no-]autostash  Temporarily stash tracked changes in the current worktree
+      --prune           Delete merged branches whose upstream is gone
+  -h, --help            Show this help message
+  -v, --version         Show version`
 
 func main() {
 	opts, err := processArgs(os.Args[1:], os.Stdout)
 	if err == nil && !opts.done {
-		err = sync(opts.prune)
+		err = sync(opts)
 	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %s\n", formatError(err))
@@ -41,11 +42,20 @@ func main() {
 	}
 }
 
+type autostashMode uint8
+
+const (
+	autostashUnset autostashMode = iota
+	autostashOn
+	autostashOff
+)
+
 // options are the parsed command line. done means help or the version was
 // printed and there is nothing left to do.
 type options struct {
-	prune bool
-	done  bool
+	autostash autostashMode
+	prune     bool
+	done      bool
 }
 
 // processArgs parses args, printing help or the version to stdout if asked.
@@ -70,6 +80,10 @@ func processArgs(args []string, stdout io.Writer) (opts options, err error) {
 		switch {
 		case a == "--prune":
 			opts.prune = true
+		case a == "--autostash":
+			opts.autostash = autostashOn
+		case a == "--no-autostash":
+			opts.autostash = autostashOff
 		case a == "--":
 			if i+1 < len(args) {
 				return options{}, fmt.Errorf("too many arguments: %q\n\n%s", args[i+1], usage)
@@ -84,6 +98,13 @@ func processArgs(args []string, stdout io.Writer) (opts options, err error) {
 	return opts, nil
 }
 
+func (o options) autostashEnabled() (bool, error) {
+	if o.autostash == autostashUnset {
+		return gitw.MergeAutoStash()
+	}
+	return o.autostash == autostashOn, nil
+}
+
 // formatError trims err and strips a leading "fatal: ".
 func formatError(err error) string {
 	return strings.TrimPrefix(strings.TrimSpace(err.Error()), "fatal: ")
@@ -96,13 +117,19 @@ type syncer struct {
 	currentBranch string
 	dir           string              // root of the current worktree
 	worktrees     map[string][]string // branch -> paths of the worktrees holding it
+	autostash     bool
 }
 
 func warnf(format string, a ...any) { fmt.Printf("warning: "+format+"\n", a...) }
 
-func sync(prune bool) error {
+func sync(opts options) error {
 	if !gitw.IsGitDir() {
 		return errors.New("not a git repository")
+	}
+
+	autostash, err := opts.autostashEnabled()
+	if err != nil {
+		return err
 	}
 
 	remote, err := gitw.RemoteFromHead()
@@ -128,6 +155,7 @@ func sync(prune bool) error {
 		currentBranch: gitw.CurrentBranch(),
 		dir:           dir,
 		worktrees:     worktrees,
+		autostash:     autostash,
 	}
 
 	if err := gitw.Fetch(remote); err != nil {
@@ -150,7 +178,7 @@ func sync(prune bool) error {
 		switch {
 		case upstream != "":
 			err = s.update(branch, upstream)
-		case gone && prune:
+		case gone && opts.prune:
 			err = s.prune(branch)
 		case gone:
 			warnf("'%s' was deleted on %s", branch, s.remote)
@@ -197,26 +225,45 @@ func (s *syncer) update(branch, upstream string) error {
 
 	// A checked out branch must move inside its worktree, or that worktree's index and files go stale.
 	// Several worktrees can hold one only through `worktree add --force`, so leave it alone.
-	switch dirs := s.worktrees[branch]; {
-	case len(dirs) == 0:
+	dirs := s.worktrees[branch]
+	switch len(dirs) {
+	case 0:
 		if err := gitw.UpdateRef(ref, upstream); err != nil {
 			return err
 		}
-	case len(dirs) > 1:
-		warnf("'%s' is checked out in several worktrees (%s), not updated", branch, strings.Join(dirs, ", "))
-		return nil
-	case !gitw.IsClean(dirs[0]):
-		warnf("'%s' not updated: %s has local changes or an operation in progress", branch, dirs[0])
-		return nil
+		printUpdated(branch, diff.A)
+	case 1:
+		s.updateIn(dirs[0], branch, upstream, diff.A)
 	default:
-		if err := gitw.FastForwardIn(dirs[0], upstream); err != nil {
-			warnf("'%s' not updated in %s: %s", branch, dirs[0], formatError(err))
-			return nil
-		}
+		warnf("'%s' is checked out in several worktrees (%s), not updated", branch, strings.Join(dirs, ", "))
+	}
+	return nil
+}
+
+func (s *syncer) updateIn(dir, branch, upstream, was string) {
+	autostash := s.autostash && dir == s.dir
+	if gitw.InProgress(dir) {
+		warnf("'%s' not updated: %s has an operation in progress", branch, dir)
+		return
+	}
+	if !autostash && !gitw.IsClean(dir) {
+		warnf("'%s' not updated: %s has local changes", branch, dir)
+		return
 	}
 
-	fmt.Printf("%sUpdated branch %s%s%s (was %s).\n", green, lightGreen, branch, resetColor, shortSHA(diff.A))
-	return nil
+	out, err := gitw.FastForwardIn(dir, upstream, autostash)
+	if err != nil {
+		warnf("'%s' not updated in %s: %s", branch, dir, formatError(err))
+		return
+	}
+	printUpdated(branch, was)
+	if out != "" {
+		fmt.Println("  " + strings.ReplaceAll(out, "\n", "\n  "))
+	}
+}
+
+func printUpdated(branch, was string) {
+	fmt.Printf("%sUpdated branch %s%s%s (was %s).\n", green, lightGreen, branch, resetColor, shortSHA(was))
 }
 
 // elsewhere returns a worktree holding branch, ignoring the current one if branch is checked out there.
@@ -227,6 +274,14 @@ func (s *syncer) elsewhere(branch string) (dir string, ok bool) {
 		}
 	}
 	return "", false
+}
+
+func (s *syncer) switched(from, to string) {
+	s.currentBranch = to
+	if s.dir != "" {
+		s.worktrees[to] = []string{s.dir}
+	}
+	delete(s.worktrees, from)
 }
 
 // prune deletes branch if it is merged (including rebased or squashed) into the default branch.
@@ -256,11 +311,7 @@ func (s *syncer) prune(branch string) error {
 		if err := gitw.Checkout(s.defaultBranch); err != nil {
 			return err
 		}
-		s.currentBranch = s.defaultBranch
-		if s.dir != "" {
-			s.worktrees[s.defaultBranch] = []string{s.dir}
-		}
-		delete(s.worktrees, branch)
+		s.switched(branch, s.defaultBranch)
 	}
 
 	if err := gitw.DeleteBranch(branch); err != nil {

@@ -1,4 +1,4 @@
-.TH GIT-SYNC 1 "2026-11-10" "git-sync" "User Commands"
+.TH GIT-SYNC 1 "2026-11-23" "git-sync" "User Commands"
 .SH NAME
 git-sync \- update all local branches from their remotes
 .SH SYNOPSIS
@@ -6,52 +6,120 @@ git-sync \- update all local branches from their remotes
 .RI [ options ]
 .SH DESCRIPTION
 .B git-sync
-fetches and prunes the remote whose
+fetches from the remote whose
 .I <remote>/HEAD
 ref exists (usually
 .BR origin ),
-then walks every local branch.
-A branch that is behind its upstream, or behind the same-named branch on that
-remote, is fast-forwarded.
-A branch whose upstream was deleted is removed only with
-.BR \-\-prune ,
-and only if its changes are in the default branch, whether merged, rebased,
-or squashed (requires git 2.40 or newer).
-Without
-.BR \-\-prune ,
-no branch is ever deleted.
+then fast-forwards branches behind their upstream. If a branch has no
+remote configured or uses a different remote, sync looks for the same
+branch name on the selected remote.
 .PP
-Branches with unpushed commits, and deleted branches that are not merged,
-are left alone and reported with a warning.
-.PP
-A branch checked out in another worktree, including one stopped mid-rebase or
-mid-bisect, is fast-forwarded there.
-If that worktree has changes to tracked files, or a rebase, bisect, merge,
-cherry-pick or revert in progress, the branch is left alone and reported with a
-warning.
-A branch checked out in several worktrees is always left alone.
-.PP
-Tags are neither fetched nor pruned.
+Remote-tracking refs that no longer exist on the remote are pruned. Tags are
+neither fetched nor pruned. Without a
+.I <remote>/HEAD
+ref it fails with
+.BR "could not find a remote" ;
+create one with
+.BR "git remote set-head origin \-a" .
 .PP
 Requires git 2.36 or newer.
+.SH BRANCHES
+.TP
+.B Behind its upstream
+Fast-forwarded.
+.TP
+.B Unpushed or diverged
+Left alone with a warning. A diverged branch stays stale until it is rebased or
+merged by hand.
+.TP
+.B Upstream deleted
+Kept with a warning, unless
+.B \-\-prune
+is given.
+.TP
+.B Identical, or no matching remote branch
+Untouched.
+.SH WORKTREES
+Sync fast-forwards a checked-out branch in its own worktree. It warns and
+skips the branch if a rebase, bisect, merge, cherry-pick or revert is underway,
+or if the fast-forward fails. Tracked changes block updates unless autostash
+is enabled for the current worktree.
+.PP
+Git blocks a fast-forward that would overwrite a non-ignored untracked file.
+Git can overwrite ignored untracked files without warning.
+.PP
+A branch checked out in several worktrees is always left alone with a warning.
+.SH AUTOSTASH
+Autostash saves and reapplies tracked changes around a fast-forward in the
+current worktree. Staged changes come back unstaged unless
+.B stash.index
+is true.
+.PP
+Sync prints Git's autostash messages under the branch's "Updated" line. After
+a conflict, the branch stays updated and Git keeps the
+.B autostash
+entry. Conflicts usually appear in the worktree. With
+.B stash.index
+enabled, the changes may exist only in the stash.
+.SH OUTPUT
+Each change shows the branch's previous commit. Output includes ANSI colour
+codes. Warnings go to standard output.
 .SH OPTIONS
 .TP
+.B \-\-autostash
+Enable autostash for the current worktree.
+.TP
+.B \-\-no-autostash
+Disable autostash.
+.PP
+The last autostash flag wins. Without either flag, sync uses
+.B merge.autoStash
+(default off). An invalid value is an error.
+.TP
 .B \-\-prune
-Delete merged branches whose upstream is gone.
+Force-delete branches whose upstream is gone and whose changes are already
+in the default branch. This includes merge, rebase, and squash merges. If
+sync cannot verify the changes, it warns and keeps the branch.
+.IP
+There is no prompt or dry run. Restore a branch with
+.B git branch
+.I name sha
+using the
+.B was
+commit from the output.
+.IP
+Before pruning the current branch, sync switches to the default branch. If
+the switch fails, sync stops with an error. Branches checked out in
+another worktree are kept.
 .TP
 .BR \-h ", " \-\-help
-Print usage information and exit.
+Print usage information and exit. Git intercepts
+.B git sync \-\-help
+to show this page, so use
+.B \-h
+for the usage text.
 .TP
 .BR \-v ", " \-\-version
 Print the version and exit.
+.TP
+.B \-\-
+End of options. Any other argument is an error.
+.SH EXIT STATUS
+Exits 0 on success, including with warnings. Any error exits 1 and prints a line
+beginning
+.B error:
+to standard error. The first error for a branch stops the run, so branches after
+it, in ASCII order, are not synced.
 .SH EXAMPLES
 .EX
 $ git sync
 Updated branch main (was 8915328).
-warning: 'feature-123' was deleted on origin
-$ git sync --prune
-Deleted branch feature-123 (was 7c24329).
+warning: 'feature\-123' was deleted on origin
+$ git sync \-\-prune
+Deleted branch feature\-123 (was 7c24329).
+$ git \-C ~/src/my\-repo sync
 .EE
 .SH SEE ALSO
 .BR git (1),
-.BR git-fetch (1)
+.BR git\-fetch (1),
+.BR git\-worktree (1)

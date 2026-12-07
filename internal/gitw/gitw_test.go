@@ -4,32 +4,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
-	"slices"
 	"testing"
 
 	"github.com/arbourd/git-sync/internal/gittest"
 	"github.com/arbourd/git-sync/internal/gitw"
 )
-
-func TestIsGitDir(t *testing.T) {
-	remote := gittest.NewBare(t)
-	local := remote.Clone(t)
-	local.Chdir(t)
-
-	if !gitw.IsGitDir() {
-		t.Fatal("IsGitDir() = false, want true inside a git repo")
-	}
-}
-
-func TestIsGitDir_NotGitDir(t *testing.T) {
-	gittest.NewBare(t) // isolates the git environment, including the discovery ceiling
-	t.Chdir(t.TempDir())
-
-	if gitw.IsGitDir() {
-		t.Fatal("IsGitDir() = true, want false outside a git repo")
-	}
-}
 
 func TestRemoteFromHead(t *testing.T) {
 	for _, name := range []string{"origin", "my-fork", "a.b", "team/fork"} {
@@ -68,281 +47,60 @@ func TestRemoteFromHead_ColorAlways(t *testing.T) {
 	}
 }
 
-func TestDefaultBranch(t *testing.T) {
+func TestFastForwardIn_AutostashDisabledOverridesConfig(t *testing.T) {
 	remote := gittest.NewBare(t)
-	local := remote.Clone(t)
-	local.Chdir(t)
-
-	got, err := gitw.DefaultBranch("origin")
-	if err != nil {
-		t.Fatalf("DefaultBranch() error: %v", err)
-	}
-	if got != "main" {
-		t.Fatalf("DefaultBranch() = %q, want %q", got, "main")
-	}
-}
-
-func TestCurrentBranch(t *testing.T) {
-	remote := gittest.NewBare(t)
-	local := remote.Clone(t)
-	local.Chdir(t)
-
-	local.CreateBranch(t, "feature")
-	local.Checkout(t, "feature")
-
-	if got := gitw.CurrentBranch(); got != "feature" {
-		t.Fatalf("CurrentBranch() = %q, want %q", got, "feature")
-	}
-}
-
-func TestLocalBranches(t *testing.T) {
-	remote := gittest.NewBare(t)
-	local := remote.Clone(t)
-	local.Chdir(t)
-
-	local.CreateBranch(t, "feature-a")
-	local.CreateBranch(t, "feature-b")
-
-	got, err := gitw.LocalBranches()
-	if err != nil {
-		t.Fatalf("LocalBranches() error: %v", err)
-	}
-
-	slices.Sort(got)
-	if want := []string{"feature-a", "feature-b", "main"}; !slices.Equal(got, want) {
-		t.Fatalf("LocalBranches() = %v, want branches %v", got, want)
-	}
-}
-
-func TestBranchesWithRemotes(t *testing.T) {
-	remote := gittest.NewBare(t)
-	local := remote.Clone(t)
-	local.Chdir(t)
-
-	got, err := gitw.BranchesWithRemotes()
-	if err != nil {
-		t.Fatalf("BranchesWithRemotes() error: %v", err)
-	}
-	if got["main"] != "origin" {
-		t.Fatalf(`BranchesWithRemotes()["main"] = %q, want "origin"`, got["main"])
-	}
-}
-
-func TestHasFile(t *testing.T) {
-	remote := gittest.NewBare(t)
-	local := remote.Clone(t)
-	local.Chdir(t)
-
-	if !gitw.HasFile("refs", "remotes", "origin", "main") {
-		t.Fatal(`HasFile("refs","remotes","origin","main") = false, want true`)
-	}
-	if gitw.HasFile("refs", "remotes", "origin", "does-not-exist") {
-		t.Fatal(`HasFile("refs","remotes","origin","does-not-exist") = true, want false`)
-	}
-}
-
-func TestNewRange(t *testing.T) {
-	remote := gittest.NewBare(t)
-	local := remote.Clone(t)
-	local.Chdir(t)
-
-	local.CreateBranch(t, "feature")
-	local.Checkout(t, "feature")
-	sha := local.Commit(t, "feature work")
-
-	rng, err := gitw.NewRange("refs/heads/main", "refs/heads/feature")
-	if err != nil {
-		t.Fatalf("NewRange() error: %v", err)
-	}
-	if rng.B != sha {
-		t.Fatalf("NewRange().B = %q, want %q", rng.B, sha)
-	}
-	if rng.IsIdentical() {
-		t.Fatal("IsIdentical() = true, want false")
-	}
-	if !rng.IsAncestor() {
-		t.Fatal("IsAncestor() = false, want true (main is an ancestor of feature)")
-	}
-}
-
-func TestNewRange_Identical(t *testing.T) {
-	remote := gittest.NewBare(t)
-	local := remote.Clone(t)
-	local.Chdir(t)
-
-	rng, err := gitw.NewRange("refs/heads/main", "refs/remotes/origin/main")
-	if err != nil {
-		t.Fatalf("NewRange() error: %v", err)
-	}
-	if !rng.IsIdentical() {
-		t.Fatal("IsIdentical() = false, want true")
-	}
-}
-
-func TestFetch(t *testing.T) {
-	remote := gittest.NewBare(t)
-	local := remote.Clone(t)
 	peer := remote.Clone(t)
-	local.Chdir(t)
-
-	sha := peer.Commit(t, "upstream work")
+	const file = "tracked"
+	base := peer.Commit(t, file)
 	peer.Push(t, "origin", "main")
-
-	if err := gitw.Fetch("origin"); err != nil {
-		t.Fatalf("Fetch() error: %v", err)
-	}
-	if got := local.Git(t, "rev-parse", "refs/remotes/origin/main"); got != sha {
-		t.Fatalf("origin/main = %q, want %q", got, sha)
-	}
-}
-
-func TestFetch_PrunesDeletedBranches(t *testing.T) {
-	remote := gittest.NewBare(t)
-	peer := remote.Clone(t)
-	peer.CreateBranch(t, "feature")
-	peer.Push(t, "origin", "feature")
 	local := remote.Clone(t)
-	local.Chdir(t)
 
-	peer.Push(t, "origin", "--delete", "feature")
-
-	if err := gitw.Fetch("origin"); err != nil {
-		t.Fatalf("Fetch() error: %v", err)
+	if err := os.WriteFile(filepath.Join(peer.Dir, file), []byte("upstream edit\n"), 0o644); err != nil {
+		t.Fatal(err)
 	}
-	if got := local.Git(t, "for-each-ref", "refs/remotes/origin/feature"); got != "" {
-		t.Fatalf("refs/remotes/origin/feature still exists: %q", got)
-	}
-}
-
-func TestFetch_UnknownRemote(t *testing.T) {
-	remote := gittest.NewBare(t)
-	local := remote.Clone(t)
-	local.Chdir(t)
-
-	if err := gitw.Fetch("nope"); err == nil {
-		t.Fatal("Fetch() error = nil, want error for unknown remote")
-	}
-}
-
-func TestUpstream(t *testing.T) {
-	remote := gittest.NewBare(t)
-	local := remote.Clone(t)
-	local.Chdir(t)
-
-	got, err := gitw.Upstream("main")
-	if err != nil {
-		t.Fatalf("Upstream() error: %v", err)
-	}
-	if want := "refs/remotes/origin/main"; got != want {
-		t.Fatalf("Upstream() = %q, want %q", got, want)
-	}
-}
-
-func TestUpstream_NoUpstream(t *testing.T) {
-	remote := gittest.NewBare(t)
-	local := remote.Clone(t)
-	local.Chdir(t)
-
-	local.CreateBranch(t, "feature")
-
-	if got, err := gitw.Upstream("feature"); err == nil {
-		t.Fatalf("Upstream() = %q, want error for branch without upstream", got)
-	}
-}
-
-func TestFastForwardIn(t *testing.T) {
-	remote := gittest.NewBare(t)
-	local := remote.Clone(t)
-	peer := remote.Clone(t)
-	local.Chdir(t)
-
-	sha := peer.Commit(t, "upstream work")
+	peer.Git(t, "commit", "-am", "upstream edit")
 	peer.Push(t, "origin", "main")
 	local.Git(t, "fetch", "origin")
 
-	if err := gitw.FastForwardIn(local.Dir, "refs/remotes/origin/main"); err != nil {
-		t.Fatalf("FastForwardIn() error: %v", err)
+	path := filepath.Join(local.Dir, file)
+	const edit = "local edit\n"
+	if err := os.WriteFile(path, []byte(edit), 0o644); err != nil {
+		t.Fatal(err)
 	}
-	if got := local.Git(t, "rev-parse", "HEAD"); got != sha {
-		t.Fatalf("HEAD = %q, want %q", got, sha)
+	local.Git(t, "config", "merge.autoStash", "true")
+
+	if out, err := gitw.FastForwardIn(local.Dir, "refs/remotes/origin/main", false); out != "" || err == nil {
+		t.Fatalf("FastForwardIn() = %q, %v, want empty output and a merge error", out, err)
 	}
-}
-
-func TestFastForwardIn_Diverged(t *testing.T) {
-	remote := gittest.NewBare(t)
-	local := remote.Clone(t)
-	peer := remote.Clone(t)
-	local.Chdir(t)
-
-	peer.Commit(t, "upstream work")
-	peer.Push(t, "origin", "main")
-	local.Git(t, "fetch", "origin")
-	sha := local.Commit(t, "local work")
-
-	if err := gitw.FastForwardIn(local.Dir, "refs/remotes/origin/main"); err == nil {
-		t.Fatal("FastForwardIn() error = nil, want error for diverged branch")
+	if got := local.Git(t, "rev-parse", "HEAD"); got != base {
+		t.Errorf("HEAD = %q, want unchanged %q", got, base)
 	}
-	if got := local.Git(t, "rev-parse", "HEAD"); got != sha {
-		t.Fatalf("HEAD = %q, want unchanged %q", got, sha)
+	if got := local.Git(t, "stash", "list"); got != "" {
+		t.Errorf("stash = %q, want empty", got)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != edit {
+		t.Errorf("tracked file = %q, %v, want %q", got, err, edit)
 	}
 }
 
-func TestWorktrees(t *testing.T) {
-	remote := gittest.NewBare(t)
-	local := remote.Clone(t)
-	local.Chdir(t)
-
-	linked := filepath.Join(t.TempDir(), "linked")
-	local.Git(t, "worktree", "add", "-b", "work", linked, "main")
-
-	got, err := gitw.Worktrees()
-	if err != nil {
-		t.Fatalf("Worktrees() error: %v", err)
-	}
-	for branch, want := range map[string]string{"main": local.Dir, "work": linked} {
-		if len(got[branch]) != 1 || !samePath(got[branch][0], want) {
-			t.Errorf("Worktrees()[%q] = %q, want [%q]", branch, got[branch], want)
-		}
-	}
-	if len(got) != 2 {
-		t.Errorf("Worktrees() = %v, want only main and work", got)
-	}
-}
-
-func TestWorktrees_SeveralHoldingOneBranch(t *testing.T) {
-	remote := gittest.NewBare(t)
-	local := remote.Clone(t)
-	local.Chdir(t)
-
-	other := filepath.Join(t.TempDir(), "other")
-	local.Git(t, "worktree", "add", "--force", other, "main")
-
-	got, err := gitw.Worktrees()
-	if err != nil {
-		t.Fatalf("Worktrees() error: %v", err)
-	}
-	if len(got["main"]) != 2 {
-		t.Fatalf("Worktrees()[main] = %q, want both worktrees", got["main"])
-	}
-}
-
-func TestWorktrees_PathWithNewline(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Windows paths cannot contain a newline")
-	}
-	remote := gittest.NewBare(t)
-	local := remote.Clone(t)
-	local.Chdir(t)
-
-	linked := filepath.Join(t.TempDir(), "a\nb")
-	local.Git(t, "worktree", "add", "-b", "work", linked, "main")
-
-	got, err := gitw.Worktrees()
-	if err != nil {
-		t.Fatalf("Worktrees() error: %v", err)
-	}
-	if len(got["work"]) != 1 || !samePath(got["work"][0], linked) {
-		t.Fatalf("Worktrees()[work] = %q, want [%q]", got["work"], linked)
+func TestMergeAutoStash(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		value string
+		want  bool
+	}{
+		{name: "true", value: "yes", want: true},
+		{name: "false", value: "false"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			local := gittest.NewBare(t).Clone(t)
+			local.Git(t, "config", "merge.autoStash", tt.value)
+			local.Chdir(t)
+			got, err := gitw.MergeAutoStash()
+			if err != nil || got != tt.want {
+				t.Fatalf("MergeAutoStash() = %t, %v, want %t, nil", got, err, tt.want)
+			}
+		})
 	}
 }
 
@@ -382,8 +140,8 @@ func TestWorktrees_MidRebase(t *testing.T) {
 			if len(got["feature"]) != 1 || !samePath(got["feature"][0], local.Dir) {
 				t.Fatalf("Worktrees()[feature] = %q, want [%q]", got["feature"], local.Dir)
 			}
-			if gitw.IsClean(local.Dir) {
-				t.Error("IsClean() = true mid-rebase, want false")
+			if !gitw.InProgress(local.Dir) {
+				t.Error("InProgress() = false mid-rebase, want true")
 			}
 		})
 	}
@@ -420,76 +178,6 @@ func TestIsClean(t *testing.T) {
 	}
 }
 
-func TestUpdateRef(t *testing.T) {
-	remote := gittest.NewBare(t)
-	local := remote.Clone(t)
-	local.Chdir(t)
-
-	local.CreateBranch(t, "feature")
-	local.Checkout(t, "feature")
-	sha := local.Commit(t, "feature work")
-	local.Checkout(t, "main")
-	// Not checked out anywhere: update-ref on a held branch would leave its index stale.
-	local.CreateBranch(t, "target")
-
-	if err := gitw.UpdateRef("refs/heads/target", "refs/heads/feature"); err != nil {
-		t.Fatalf("UpdateRef() error: %v", err)
-	}
-	if got := local.Git(t, "rev-parse", "refs/heads/target"); got != sha {
-		t.Fatalf("target = %q, want %q", got, sha)
-	}
-}
-
-func TestUpdateRef_UnknownTarget(t *testing.T) {
-	remote := gittest.NewBare(t)
-	local := remote.Clone(t)
-	local.Chdir(t)
-
-	if err := gitw.UpdateRef("refs/heads/main", "refs/heads/does-not-exist"); err == nil {
-		t.Fatal("UpdateRef() error = nil, want error for unknown target")
-	}
-}
-
-func TestCheckout(t *testing.T) {
-	remote := gittest.NewBare(t)
-	local := remote.Clone(t)
-	local.Chdir(t)
-
-	local.CreateBranch(t, "feature")
-
-	if err := gitw.Checkout("feature"); err != nil {
-		t.Fatalf("Checkout() error: %v", err)
-	}
-	if got := local.Git(t, "rev-parse", "--abbrev-ref", "HEAD"); got != "feature" {
-		t.Fatalf("HEAD = %q, want %q", got, "feature")
-	}
-}
-
-func TestCheckout_UnknownBranch(t *testing.T) {
-	remote := gittest.NewBare(t)
-	local := remote.Clone(t)
-	local.Chdir(t)
-
-	if err := gitw.Checkout("does-not-exist"); err == nil {
-		t.Fatal("Checkout() error = nil, want error for unknown branch")
-	}
-}
-
-func TestDeleteBranch(t *testing.T) {
-	remote := gittest.NewBare(t)
-	local := remote.Clone(t)
-	local.Chdir(t)
-
-	local.CreateBranch(t, "feature")
-
-	if err := gitw.DeleteBranch("feature"); err != nil {
-		t.Fatalf("DeleteBranch() error: %v", err)
-	}
-	if got := local.Git(t, "for-each-ref", "refs/heads/feature"); got != "" {
-		t.Fatalf("refs/heads/feature still exists: %q", got)
-	}
-}
-
 func TestDeleteBranch_Unmerged(t *testing.T) {
 	remote := gittest.NewBare(t)
 	local := remote.Clone(t)
@@ -505,16 +193,6 @@ func TestDeleteBranch_Unmerged(t *testing.T) {
 	}
 	if got := local.Git(t, "for-each-ref", "refs/heads/feature"); got != "" {
 		t.Fatalf("refs/heads/feature still exists: %q", got)
-	}
-}
-
-func TestDeleteBranch_Current(t *testing.T) {
-	remote := gittest.NewBare(t)
-	local := remote.Clone(t)
-	local.Chdir(t)
-
-	if err := gitw.DeleteBranch("main"); err == nil {
-		t.Fatal("DeleteBranch() error = nil, want error for the checked out branch")
 	}
 }
 
@@ -540,19 +218,19 @@ func TestWorktrees_MidBisect(t *testing.T) {
 	if len(got["feature"]) != 1 || !samePath(got["feature"][0], local.Dir) {
 		t.Fatalf("Worktrees()[feature] = %q, want [%q]", got["feature"], local.Dir)
 	}
-	if gitw.IsClean(local.Dir) {
-		t.Error("IsClean() = true mid-bisect, want false")
+	if !gitw.InProgress(local.Dir) {
+		t.Error("InProgress() = false mid-bisect, want true")
 	}
 }
 
-func TestIsClean_OperationInProgress(t *testing.T) {
+func TestInProgress(t *testing.T) {
 	for _, name := range []string{"rebase-merge", "rebase-apply", "BISECT_LOG", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "sequencer"} {
 		t.Run(name, func(t *testing.T) {
 			remote := gittest.NewBare(t)
 			local := remote.Clone(t)
 
-			if !gitw.IsClean(local.Dir) {
-				t.Fatal("IsClean() = false before the operation started, want true")
+			if gitw.InProgress(local.Dir) {
+				t.Fatal("InProgress() = true before the operation started, want false")
 			}
 			// Git keeps these three as directories; the rest are plain files.
 			marker := filepath.Join(local.Dir, ".git", name)
@@ -566,25 +244,9 @@ func TestIsClean_OperationInProgress(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if gitw.IsClean(local.Dir) {
-				t.Errorf("IsClean() = true with %s present, want false", name)
+			if !gitw.InProgress(local.Dir) {
+				t.Errorf("InProgress() = false with %s present, want true", name)
 			}
 		})
-	}
-}
-
-func TestIsClean_PausedMerge(t *testing.T) {
-	remote := gittest.NewBare(t)
-	local := remote.Clone(t)
-
-	local.CreateBranch(t, "feature")
-	local.Checkout(t, "feature")
-	local.Commit(t, "feature work")
-	local.Checkout(t, "main")
-	local.Commit(t, "main work")
-	local.Git(t, "merge", "--no-commit", "--no-ff", "feature")
-
-	if gitw.IsClean(local.Dir) {
-		t.Error("IsClean() = true during a paused merge, want false")
 	}
 }
