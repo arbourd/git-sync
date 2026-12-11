@@ -31,6 +31,18 @@ func NewBare(t testing.TB) *Repo {
 	return &Repo{Dir: dir}
 }
 
+// NewSHA256 creates a non-bare SHA-256 repository with one initial commit on "main".
+func NewSHA256(t testing.TB) *Repo {
+	t.Helper()
+	isolate(t)
+
+	dir := t.TempDir()
+	runIn(t, dir, "init", "--object-format=sha256", "-b", "main")
+	runIn(t, dir, "commit", "--allow-empty", "-m", "initial commit")
+
+	return &Repo{Dir: dir}
+}
+
 // Clone clones r into a fresh temp directory, tracked as "origin".
 func (r *Repo) Clone(t testing.TB) *Repo {
 	t.Helper()

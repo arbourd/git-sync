@@ -981,3 +981,29 @@ func TestProcessArgs(t *testing.T) {
 		})
 	}
 }
+
+func TestSync_HashesFollowCoreAbbrev(t *testing.T) {
+	local, peer := newRepos(t)
+	publish(t, peer, local, "feature")
+	oldMain := refSHA(t, local, "main")
+	featureSHA := refSHA(t, local, "feature")
+	peer.Push(t, "origin", "--delete", "feature")
+	newMain := pushCommit(t, peer, "main", "main more")
+	local.Git(t, "config", "core.abbrev", "12")
+
+	local.Chdir(t)
+	out := mustSync(t, withPrune)
+
+	wantOutput(t, out, "Updated branch main (was "+oldMain[:12]+")")
+	wantOutput(t, out, "Deleted branch feature (was "+featureSHA[:12]+")")
+	wantRef(t, local, "main", newMain)
+	wantRef(t, local, "feature", "")
+}
+
+func TestShortSHA_Fallback(t *testing.T) {
+	gittest.NewBare(t).Clone(t).Chdir(t)
+
+	if got := shortSHA("0123456789abcdef"); got != "0123456" {
+		t.Errorf("shortSHA = %q, want fallback 0123456", got)
+	}
+}

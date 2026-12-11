@@ -326,8 +326,11 @@ func localRef(branch string) string {
 	return "refs/heads/" + branch
 }
 
-// shortSHA returns the first 7 characters of rev.
+// shortSHA abbreviates rev with git, falling back to its first 7 characters.
 func shortSHA(rev string) string {
+	if short, err := gitw.ShortSHA(rev); err == nil {
+		return short
+	}
 	if len(rev) <= 7 {
 		return rev
 	}
