@@ -250,3 +250,23 @@ func TestInProgress(t *testing.T) {
 		})
 	}
 }
+
+func TestIsApplied_SHA256(t *testing.T) {
+	repo := gittest.NewSHA256(t)
+	repo.Git(t, "checkout", "-b", "feature")
+	repo.Commit(t, "work")
+	repo.Checkout(t, "main")
+	repo.Git(t, "merge", "--squash", "feature")
+	repo.Git(t, "commit", "-m", "squashed work")
+	repo.Chdir(t)
+
+	if !gitw.IsApplied("feature", "main") {
+		t.Error("IsApplied = false, want true for work already on main in a SHA-256 repo")
+	}
+
+	repo.Checkout(t, "feature")
+	repo.Commit(t, "unmerged")
+	if gitw.IsApplied("feature", "main") {
+		t.Error("IsApplied = true, want false for a branch with unmerged work")
+	}
+}

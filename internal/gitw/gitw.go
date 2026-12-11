@@ -141,9 +141,14 @@ func mergeResult(branch, upstream string) mergeOutcome {
 		return mergeUnavailable
 	}
 
+	empty, err := emptyTree()
+	if err != nil {
+		return mergeUnavailable
+	}
+
 	// GIT_ATTR_NOSYSTEM=1 git --attr-source=<empty-tree> -c core.attributesFile=<os.DevNull> merge-tree --write-tree <upstream> <branch>
 	out, err := git.Raw("merge-tree", func(g *types.Cmd) {
-		g.AddBaseOptions("--attr-source=" + emptyTree)
+		g.AddBaseOptions("--attr-source=" + empty)
 		g.AddBaseOptions("-c")
 		g.AddBaseOptions("core.attributesFile=" + os.DevNull)
 		g.AddOptions("--write-tree")
@@ -167,6 +172,22 @@ func mergeResult(branch, upstream string) mergeOutcome {
 		return mergeSame
 	}
 	return mergeAdds
+}
+
+// emptyTree returns the object id of the empty tree in the repo's object format.
+// It's computed, not a constant, because a SHA-256 repo's empty tree isn't the SHA-1 one.
+func emptyTree() (string, error) {
+	// git hash-object -t tree /dev/null
+	out, err := git.Raw("hash-object", func(g *types.Cmd) {
+		g.AddOptions("-t")
+		g.AddOptions("tree")
+		g.AddOptions(os.DevNull)
+		g.Executor = executor("")
+	})
+	if err != nil {
+		return "", fmt.Errorf("empty tree: %w", err)
+	}
+	return strings.TrimSpace(out), nil
 }
 
 // executor runs git with stdin and extra env, which the default executor can't.
@@ -195,9 +216,6 @@ func hasInfoMergeAttributes() bool {
 	}
 	return err != nil || strings.Contains(string(content), "merge")
 }
-
-// emptyTree is the object ID of Git's empty tree in SHA-1 repositories.
-const emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 // patchIDs returns the verbatim patch-id of each patch in the output of git cmd args.
 // Whitespace counts, so patches that differ only in whitespace don't match.
@@ -307,6 +325,20 @@ func CurrentBranch() string {
 	}
 
 	return strings.TrimSpace(out)
+}
+
+// ShortSHA returns the shortest unique abbreviation of rev, honoring core.abbrev.
+func ShortSHA(rev string) (string, error) {
+	// git rev-parse --short <rev>
+	out, err := git.Raw("rev-parse", func(g *types.Cmd) {
+		g.AddOptions("--short")
+		g.AddOptions(rev)
+		g.Executor = executor("")
+	})
+	if err != nil {
+		return "", fmt.Errorf("short sha: %w", err)
+	}
+	return strings.TrimSpace(out), nil
 }
 
 // DefaultBranch gets the default branch (like main) from the remote refs.
