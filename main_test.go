@@ -362,6 +362,160 @@ func TestSync_PruneStopsWhenSwitchFails(t *testing.T) {
 	}
 }
 
+func TestSync_MainRemoteFallback(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		forkHEAD     bool
+		danglingHEAD bool
+	}{
+		{name: "one HEAD"},
+		{name: "multiple HEADs", forkHEAD: true},
+		{name: "dangling HEAD ignored", danglingHEAD: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			local, peer := newRepos(t)
+			local.Git(t, "branch", "--unset-upstream", "main")
+			local.Git(t, "remote", "add", "fork", peer.Dir)
+			if tt.forkHEAD {
+				local.Git(t, "fetch", "fork")
+				local.Git(t, "remote", "set-head", "fork", "main")
+			}
+			if tt.danglingHEAD {
+				local.Git(t, "symbolic-ref", "refs/remotes/fork/HEAD", "refs/remotes/fork/gone")
+			}
+			before := refSHA(t, local, "main")
+			after := pushCommit(t, peer, "main", "main remote fallback")
+
+			local.Chdir(t)
+			if tt.forkHEAD {
+				const wantErr = "could not find a remote with a HEAD ref that matches default branch tracking"
+				if _, err := runSync(t, options{}); err == nil || err.Error() != wantErr {
+					t.Fatalf("sync() error = %v, want %q", err, wantErr)
+				}
+				wantRef(t, local, "main", before)
+				return
+			}
+			mustSync(t, options{})
+			wantRef(t, local, "main", after)
+		})
+	}
+}
+
+func forkSetup(t *testing.T) (local, peer *gittest.Repo) {
+	t.Helper()
+
+	upstream := gittest.NewBare(t)
+	local, peer = upstream.Clone(t), upstream.Clone(t)
+	forkDir := t.TempDir()
+	upstream.Git(t, "clone", "--bare", upstream.Dir, forkDir)
+
+	local.Git(t, "remote", "rename", "origin", "upstream")
+	local.Git(t, "remote", "add", "origin", forkDir)
+	peer.Git(t, "remote", "add", "fork", forkDir)
+
+	peer.CreateBranch(t, "feature")
+	peer.Push(t, "fork", "feature")
+	track(t, local, "feature")
+
+	local.Git(t, "remote", "set-head", "origin", "main")
+	local.Git(t, "remote", "set-head", "upstream", "main")
+
+	return local, peer
+}
+
+func TestSync_ForkBranch(t *testing.T) {
+	tests := []struct {
+		name        string
+		opts        options
+		squash      bool
+		prepare     func(t *testing.T, local *gittest.Repo)
+		wantDeleted bool
+		wantOutput  string
+	}{
+		{
+			name:        "squash merged",
+			opts:        withPrune,
+			squash:      true,
+			wantDeleted: true,
+			wantOutput:  "Deleted branch feature",
+		},
+		{
+			name:       "unmerged",
+			opts:       withPrune,
+			wantOutput: "'feature' was deleted on origin",
+		},
+		{
+			name:       "prune disabled",
+			squash:     true,
+			wantOutput: "'feature' was deleted on origin",
+		},
+		{
+			name:   "fetch failed",
+			opts:   withPrune,
+			squash: true,
+			prepare: func(t *testing.T, local *gittest.Repo) {
+				local.Git(t, "remote", "set-url", "origin", filepath.Join(t.TempDir(), "missing"))
+				local.Git(t, "update-ref", "-d", "refs/remotes/origin/feature")
+			},
+			wantOutput: "could not fetch origin",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			local, peer := forkSetup(t)
+			local.Chdir(t)
+			peer.Checkout(t, "feature")
+
+			for _, msg := range []string{"fork feature one", "fork feature two"} {
+				sha := peer.Commit(t, msg)
+				peer.Push(t, "fork", "feature")
+				mustSync(t, options{})
+				wantRef(t, local, "feature", sha)
+			}
+			wantFeature := refSHA(t, peer, "feature")
+
+			peer.Checkout(t, "main")
+			peer.Commit(t, "upstream change")
+			if tt.squash {
+				peer.Git(t, "merge", "--squash", "feature")
+				peer.Git(t, "commit", "-m", "Squash feature")
+			}
+			mainSHA := peer.Git(t, "rev-parse", "HEAD")
+			peer.Push(t, "origin", "main")
+			peer.Push(t, "fork", "--delete", "feature")
+			if tt.prepare != nil {
+				tt.prepare(t, local)
+			}
+
+			out := mustSync(t, tt.opts)
+			wantRef(t, local, "main", mainSHA)
+			wantOutput(t, out, tt.wantOutput)
+			if tt.wantDeleted {
+				wantFeature = ""
+			}
+			wantRef(t, local, "feature", wantFeature)
+		})
+	}
+}
+
+func TestSync_PruneKeepsBranchWithUnusableRemote(t *testing.T) {
+	for _, remote := range []string{".", "missing", "file:///missing"} {
+		t.Run(remote, func(t *testing.T) {
+			local := gittest.NewBare(t).Clone(t)
+			local.CreateBranch(t, "feature")
+			local.Git(t, "config", "branch.feature.remote", remote)
+			local.Git(t, "config", "branch.feature.merge", "refs/heads/missing")
+			sha := refSHA(t, local, "feature")
+
+			local.Chdir(t)
+			if out := mustSync(t, withPrune); out != "" {
+				t.Errorf("output = %q, want none", out)
+			}
+			wantRef(t, local, "feature", sha)
+		})
+	}
+}
+
 func TestSync_PruneKeepsBranchWithRemoteButNoUpstream(t *testing.T) {
 	local := gittest.NewBare(t).Clone(t)
 	// A remote alone does not establish an upstream branch.

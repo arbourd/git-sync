@@ -1,6 +1,6 @@
 # git-sync
 
-`git sync` updates eligible local branches from one remote.
+`git sync` updates eligible local branches across multiple remotes.
 
 ## Installation
 
@@ -54,9 +54,9 @@ Use `git sync -h` for usage or `git sync --help` for the man page.
 
 ### Pruning
 
-`--prune` force-deletes branches whose upstream is gone and whose changes are
-already in the remote default branch. If sync cannot determine that the
-changes are present, it warns and keeps the branch. There is no dry run.
+`--prune` force-deletes branches whose upstream is gone from their tracked remote
+and whose changes are already in the main remote's default branch.
+If sync cannot determine that the changes are present, it warns and keeps the branch.
 
 Restore a deleted branch with `git branch <name> <sha>`.
 Use the `was <sha>` from the output.

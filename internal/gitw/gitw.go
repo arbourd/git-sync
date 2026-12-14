@@ -256,21 +256,14 @@ func HasFile(segments ...string) bool {
 	return err == nil
 }
 
-// RemoteFromHead gets the remote where the HEAD is.
-func RemoteFromHead() (string, error) {
-	// git branch --remotes --color=never
-	remotes, err := git.Branch(branch.Remotes, branch.Color("never"))
+// Remotes returns the names of configured remotes.
+func Remotes() ([]string, error) {
+	// git remote
+	out, err := git.Raw("remote")
 	if err != nil {
-		return "", err
+		return nil, errors.New(out)
 	}
-
-	r := regexp.MustCompile(`(?m)^\s*(.+)/HEAD ->`)
-	match := r.FindStringSubmatch(remotes)
-
-	if len(match) < 2 {
-		return "", fmt.Errorf("could not find a remote")
-	}
-	return match[1], nil
+	return outputLines(out), nil
 }
 
 // BranchesWithRemotes returns a map of local branches to their remote.
@@ -297,23 +290,29 @@ func BranchesWithRemotes() (map[string]string, error) {
 	return branchToRemote, nil
 }
 
-// LocalBranches gets a list of all local branches as a slice of strings.
-func LocalBranches() ([]string, error) {
-	// git for-each-ref "--format='%(refname:short)'" refs/heads/
+// LocalBranch holds a branch name and the ref Git maps its upstream to.
+type LocalBranch struct {
+	Name     string
+	Upstream string
+}
+
+// LocalBranches lists local branches and their upstream refs, even if those refs are gone.
+func LocalBranches() ([]LocalBranch, error) {
+	// git for-each-ref --format='%(refname:lstrip=2)%09%(upstream)' refs/heads/
 	out, err := git.Raw("for-each-ref", func(g *types.Cmd) {
-		g.AddOptions("--format='%(refname:short)'")
+		g.AddOptions("--format=%(refname:lstrip=2)%09%(upstream)")
 		g.AddOptions("refs/heads/")
 	})
 	if err != nil {
-		return []string{}, errors.New(out)
+		return nil, errors.New(out)
 	}
 
-	lines := outputLines(out)
-	for i := range lines {
-		lines[i] = strings.Trim(lines[i], "'")
+	var branches []LocalBranch
+	for _, line := range outputLines(out) {
+		name, upstream, _ := strings.Cut(line, "\t")
+		branches = append(branches, LocalBranch{Name: name, Upstream: upstream})
 	}
-
-	return lines, nil
+	return branches, nil
 }
 
 // CurrentBranch gets the current local branch.
@@ -376,27 +375,6 @@ func Fetch(remote string) error {
 		return fmt.Errorf("%s: %w", strings.TrimSpace(out), err)
 	}
 	return nil
-}
-
-// Upstream returns the full upstream ref of branch (like refs/remotes/origin/main).
-// It errors if the branch has no upstream, including when it was deleted on the remote.
-func Upstream(branch string) (string, error) {
-	// git rev-parse --symbolic-full-name '<branch>@{upstream}'
-	out, err := git.RevParse(revparse.SymbolicFullName, revparse.Args(branch+"@{upstream}"))
-	if err != nil {
-		return "", errors.New(out)
-	}
-	return strings.TrimSpace(out), nil
-}
-
-// HasMergeConfig reports whether branch has an upstream configured (branch.<name>.merge).
-func HasMergeConfig(branch string) bool {
-	// git config --get branch.<branch>.merge
-	_, err := git.Raw("config", func(g *types.Cmd) {
-		g.AddOptions("--get")
-		g.AddOptions("branch." + branch + ".merge")
-	})
-	return err == nil
 }
 
 // Worktrees maps each checked out branch to the paths of the worktrees holding it.

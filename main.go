@@ -23,7 +23,7 @@ var Version = "dev"
 
 const usage = `Usage: git-sync [options]
 
-Update eligible local branches from one remote.
+Update eligible local branches from their remotes.
 
 Options:
       --[no-]autostash  Temporarily stash tracked changes in the current worktree
@@ -132,12 +132,17 @@ func sync(opts options) error {
 		return err
 	}
 
-	remote, err := gitw.RemoteFromHead()
+	remotes, err := gitw.Remotes()
 	if err != nil {
 		return err
 	}
 
-	defaultBranch, err := gitw.DefaultBranch(remote)
+	tracking, err := gitw.BranchesWithRemotes()
+	if err != nil {
+		return err
+	}
+
+	remote, defaultBranch, err := mainRemote(remotes, tracking)
 	if err != nil {
 		return err
 	}
@@ -167,21 +172,41 @@ func sync(opts options) error {
 		return err
 	}
 
-	tracking, err := gitw.BranchesWithRemotes()
-	if err != nil {
-		return err
+	needed := make(map[string]bool)
+	for _, branch := range branches {
+		if r := tracking[branch.Name]; r != "" {
+			needed[r] = true
+		}
+	}
+	fetched := map[string]bool{remote: true}
+	for _, name := range remotes {
+		if name == remote || !needed[name] {
+			continue
+		}
+		if err := gitw.Fetch(name); err != nil {
+			warnf("could not fetch %s: %s", name, formatError(err))
+			continue
+		}
+		fetched[name] = true
 	}
 
 	for _, branch := range branches {
-		upstream, gone := s.upstream(branch, tracking[branch] == s.remote)
-
+		name := branch.Name
+		branchRemote := tracking[name]
 		switch {
-		case upstream != "":
-			err = s.update(branch, upstream)
-		case gone && opts.prune:
-			err = s.prune(branch)
-		case gone:
-			warnf("'%s' was deleted on %s", branch, s.remote)
+		case branchRemote == "":
+			candidate := fmt.Sprintf("refs/remotes/%s/%s", remote, name)
+			if gitw.HasFile(candidate) {
+				err = s.update(name, candidate)
+			}
+		case !fetched[branchRemote] || branch.Upstream == "":
+			continue
+		case gitw.HasFile(branch.Upstream):
+			err = s.update(name, branch.Upstream)
+		case opts.prune:
+			err = s.prune(name, branchRemote)
+		default:
+			warnf("'%s' was deleted on %s", name, branchRemote)
 		}
 		if err != nil {
 			return err
@@ -191,20 +216,33 @@ func sync(opts options) error {
 	return nil
 }
 
-// upstream returns the remote ref branch should match.
-// gone is true if a tracked branch's upstream was deleted.
-func (s *syncer) upstream(branch string, tracked bool) (upstream string, gone bool) {
-	if tracked {
-		upstream, err := gitw.Upstream(branch)
-		// Without a configured upstream, there was nothing to lose.
-		return upstream, err != nil && gitw.HasMergeConfig(branch)
+// mainRemote prefers a remote tracked by its local default branch.
+func mainRemote(remotes []string, tracking map[string]string) (string, string, error) {
+	var remote, defaultBranch string
+	var fallbackRemote, fallbackBranch string
+	headCount := 0
+	for _, name := range remotes {
+		branch, err := gitw.DefaultBranch(name)
+		if err != nil || !gitw.HasFile("refs/remotes", name, "HEAD") {
+			continue
+		}
+		headCount++
+		fallbackRemote, fallbackBranch = name, branch
+		if tracking[branch] != name {
+			continue
+		}
+		if remote != "" {
+			return "", "", errors.New("multiple remotes are tracked by their default branches")
+		}
+		remote, defaultBranch = name, branch
 	}
-
-	candidate := fmt.Sprintf("refs/remotes/%s/%s", s.remote, branch)
-	if gitw.HasFile(candidate) {
-		return candidate, false
+	if remote != "" {
+		return remote, defaultBranch, nil
 	}
-	return "", false
+	if headCount == 1 {
+		return fallbackRemote, fallbackBranch, nil
+	}
+	return "", "", errors.New("could not find a remote with a HEAD ref that matches default branch tracking")
 }
 
 // update fast-forwards branch to upstream, or warns if it has local commits.
@@ -285,7 +323,7 @@ func (s *syncer) switched(from, to string) {
 }
 
 // prune deletes branch if it is merged (including rebased or squashed) into the default branch.
-func (s *syncer) prune(branch string) error {
+func (s *syncer) prune(branch, remote string) error {
 	defaultRef := fmt.Sprintf("refs/remotes/%s/%s", s.remote, s.defaultBranch)
 	diff, err := gitw.NewRange(localRef(branch), defaultRef)
 	if err != nil {
@@ -293,19 +331,19 @@ func (s *syncer) prune(branch string) error {
 	}
 
 	if !diff.IsAncestor() && !gitw.IsApplied(localRef(branch), defaultRef) {
-		warnf("'%s' was deleted on %s, but appears not merged into '%s'", branch, s.remote, s.defaultBranch)
+		warnf("'%s' was deleted on %s, but appears not merged into '%s'", branch, remote, s.defaultBranch)
 		return nil
 	}
 
 	if dir, ok := s.elsewhere(branch); ok {
-		warnf("'%s' was deleted on %s, but is checked out in %s, not deleted", branch, s.remote, dir)
+		warnf("'%s' was deleted on %s, but is checked out in %s, not deleted", branch, remote, dir)
 		return nil
 	}
 
 	// Can't delete the checked out branch.
 	if branch == s.currentBranch {
 		if dir, ok := s.elsewhere(s.defaultBranch); ok {
-			warnf("'%s' was deleted on %s, but '%s' is checked out in %s, not deleted", branch, s.remote, s.defaultBranch, dir)
+			warnf("'%s' was deleted on %s, but '%s' is checked out in %s, not deleted", branch, remote, s.defaultBranch, dir)
 			return nil
 		}
 		if err := gitw.Checkout(s.defaultBranch); err != nil {
