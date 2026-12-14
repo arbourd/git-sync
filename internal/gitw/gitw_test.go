@@ -4,46 +4,46 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/arbourd/git-sync/internal/gittest"
 	"github.com/arbourd/git-sync/internal/gitw"
 )
 
-func TestRemoteFromHead(t *testing.T) {
-	for _, name := range []string{"origin", "my-fork", "a.b", "team/fork"} {
-		t.Run(name, func(t *testing.T) {
-			remote := gittest.NewBare(t)
-			local := remote.Clone(t)
-			if name != "origin" {
-				local.Git(t, "remote", "rename", "origin", name)
-				local.Git(t, "remote", "set-head", name, "main")
-			}
-			local.Chdir(t)
+func TestRemotes(t *testing.T) {
+	remote := gittest.NewBare(t)
+	local := remote.Clone(t)
+	local.Git(t, "remote", "add", "team/fork", remote.Dir)
+	local.Chdir(t)
 
-			got, err := gitw.RemoteFromHead()
-			if err != nil {
-				t.Fatalf("RemoteFromHead() error: %v", err)
-			}
-			if got != name {
-				t.Fatalf("RemoteFromHead() = %q, want %q", got, name)
-			}
-		})
+	got, err := gitw.Remotes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got, []string{"origin", "team/fork"}) {
+		t.Errorf("Remotes() = %q, want origin and team/fork", got)
 	}
 }
 
-func TestRemoteFromHead_ColorAlways(t *testing.T) {
-	remote := gittest.NewBare(t)
-	local := remote.Clone(t)
-	local.Git(t, "config", "color.branch", "always")
+func TestLocalBranches(t *testing.T) {
+	local := gittest.NewBare(t).Clone(t)
+	local.Git(t, "branch", "--track", "feature", "origin/main")
+	local.CreateBranch(t, "solo")
+	local.Git(t, "update-ref", "-d", "refs/remotes/origin/main")
 	local.Chdir(t)
 
-	got, err := gitw.RemoteFromHead()
+	got, err := gitw.LocalBranches()
 	if err != nil {
-		t.Fatalf("RemoteFromHead() error: %v", err)
+		t.Fatal(err)
 	}
-	if got != "origin" {
-		t.Fatalf("RemoteFromHead() = %q, want %q", got, "origin")
+	want := []gitw.LocalBranch{
+		{Name: "feature", Upstream: "refs/remotes/origin/main"},
+		{Name: "main", Upstream: "refs/remotes/origin/main"},
+		{Name: "solo"},
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("LocalBranches() = %+v, want %+v", got, want)
 	}
 }
 

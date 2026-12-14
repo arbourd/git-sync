@@ -16,7 +16,9 @@ If sync exits 1, report any changes it already made. The first error stops the r
 
 ## Handle warnings and errors
 
-- If sync reports `could not find a remote`, report that the repository needs a `<remote>/HEAD` ref. For `origin`, suggest `git remote set-head origin -a`.
+- If sync reports `could not find a remote with a HEAD ref that matches default branch tracking`, inspect each remote's HEAD ref and its default branch's local tracking configuration. If the intended main remote is `origin` and `origin/HEAD` is missing or points to a deleted branch, suggest `git remote set-head origin -a`.
+- If sync reports `multiple remotes are tracked by their default branches`, report the matching remotes and their local branches.
+- If sync warns `could not fetch <remote>`, report the fetch error and list the local branches that track that remote.
 - If sync skips a branch with unpushed commits or diverged history, report the branch and the reason.
 - If a worktree blocks an update, report the branch, worktree, and reason from the warning.
 - Git can overwrite ignored untracked files during a fast-forward. Git blocks overwrites of other untracked files.
@@ -32,9 +34,9 @@ Report the entry, branch, and worktree.
 
 ## Pruning
 
-`--prune` force-deletes branches whose upstream is gone and whose changes are already in the remote default branch.
+`--prune` force-deletes branches whose upstream is gone from their tracked remote and whose changes are in the main remote's default branch.
 Deletion takes effect immediately. There is no dry run.
 To restore a branch, use `git branch <name> <sha>` with the `was <sha>` from the deletion output.
 
-For command behavior and recovery details, read `git sync --help`.
+If remote selection fails or you need pruning or recovery details, read `git sync --help`.
 For the supported flags, run `git sync -h`.

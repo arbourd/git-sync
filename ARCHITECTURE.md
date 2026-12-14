@@ -20,14 +20,17 @@ The local Git repository stores refs, configuration, and stash entries.
 
 `sync` follows this sequence.
 
-1. `sync` selects the remote with a `<remote>/HEAD` ref and finds its default branch.
-2. `sync` records which worktrees hold each branch, then fetches once.
-3. `upstream` reads the configured upstream if the branch tracks the selected remote. Otherwise, it looks for the same branch name on that remote.
-4. If an upstream exists, `sync` calls `update`. If the configured upstream is gone and the user passes `--prune`, `sync` calls `prune`.
+1. `mainRemote` reads each remote's default branch from `<remote>/HEAD`. It selects the remote whose default branch has a same-named local branch that tracks it. With no tracking match, it uses the only remote whose HEAD ref resolves. It returns an error if neither rule gives a unique choice.
+2. `sync` records which worktrees hold each branch and fetches the main remote. It lists local branches and fetches each additional configured remote that a local branch tracks.
+3. For a branch with no configured remote, `sync` looks for the same branch name on the main remote. For a tracked branch, `sync` uses the upstream ref that Git maps on its own remote. Sync skips a tracked branch if Git supplies no upstream ref or if sync did not fetch its remote successfully.
+4. If the upstream ref exists, `sync` calls `update`. If the tracked upstream ref is gone, `sync` warns or calls `prune` when the user passes `--prune`.
 
 Sync warns and skips branches with unpushed commits or diverged history. The first error that reaches `sync` stops the run.
 
 ## Fetch
+
+A fetch failure on the main remote stops sync.
+A fetch failure on another remote produces a `could not fetch <remote>` warning. Sync skips the branches that track that remote.
 
 `gitw.Fetch` prunes stale remote-tracking refs.
 It passes `--no-tags --no-prune-tags` to disable automatic tag fetching and the tag mapping added by `fetch.pruneTags`.
@@ -58,12 +61,12 @@ If the stash conflicts when Git reapplies it, the branch stays updated and Git k
 
 ## Pruning
 
-`prune` first tests whether the remote default branch contains the branch tip.
+`prune` first tests whether the main remote's default branch contains the branch tip.
 If that test fails, `gitw.IsApplied` looks for changes that a rebase or squash can carry over.
 In that test, a branch with no net change from the merge base stays because an empty diff cannot prove that a merge occurred.
 
 `mergeResult` uses `git merge-tree --write-tree` to test the merge.
-If a clean merge leaves the remote default branch unchanged, `IsApplied` treats the changes as present.
+If a clean merge leaves the main remote's default branch unchanged, `IsApplied` treats the changes as present.
 If a clean merge adds changes, `prune` keeps the branch.
 `prune` also keeps the branch if the merge test is unavailable or `IsApplied` cannot establish a match.
 
