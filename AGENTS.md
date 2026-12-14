@@ -1,6 +1,8 @@
 # AGENTS.md
 
-`git-sync` is a Go CLI invoked as `git sync`. `sync()` in `main.go` coordinates branch updates; `internal/gitw` wraps git plumbing.
+Before changing fetch, read [Fetch](ARCHITECTURE.md#fetch) and commit `c67dd55`.
+Before changing branch updates or autostash, read [Branch updates and worktrees](ARCHITECTURE.md#branch-updates-and-worktrees).
+Before changing branch deletion or merge detection, read [Pruning](ARCHITECTURE.md#pruning).
 
 ## Commands
 
@@ -13,38 +15,46 @@ mandoc -T lint -W warning man/git-sync.1                    # lint the man page 
 bunx --package renovate renovate-config-validator --strict  # validate .github/renovate.json
 ```
 
-Run `git sync` only in disposable test repositories; it fetches and changes branches in the current repository.
+Run `git sync` only in disposable test repositories because it fetches and changes branches.
 
 ## CLI flags
 
 - Before `--`, help and version requests exit 0 and take precedence over other arguments.
-- `--` ends option parsing.
+- `--` ends option parsing. Reject positional arguments, including any argument after `--`.
 - Invalid input prints `error: <message>` plus usage to stderr and exits 1.
-- Git intercepts `git sync --help` to open the man page; use `-h` for in-binary help.
-- Parse flags by hand in `processArgs`, not with the stdlib `flag` package.
-- `git sync` takes no positional arguments; any argument after `--` is an error.
+- Use `-h` for in-binary help. Git intercepts `git sync --help` to open the man page.
+- Parse flags by hand in `processArgs`.
 - Add cases to `TestProcessArgs` for every new flag.
-- When flags, output, or behavior change, update `usage` in `main.go`, `man/git-sync.1`, `README.md`, and `skills/git-sync/SKILL.md` together.
+- For user-visible CLI changes, update the relevant help text in `main.go`, `man/git-sync.1`, and `skills/git-sync/SKILL.md`.
+- Update `README.md` when its usage examples or behavior summary change.
 
 ## Hard constraints
 
-- **Git operations:** use `internal/gitw` for non-test git operations. Its `executor` is the path for calls that need stdin, extra environment, or stdout-only output.
-  - Show the equivalent Git command above each call in `internal/gitw/gitw.go`, including flags, environment overrides, and argument placeholders.
-- **Git parity:** Reproduce lock, hook, or autostash failures with plain Git first. Preserve Git's recovery behavior and surface any output git-sync hides.
-- **Fetch:** retain `--no-tags --no-prune-tags`; force-moved tags can make `fetch.pruneTags` fail and abort sync. Read commit `c67dd55` before changing fetch behavior.
-- **Worktrees:**
-  - Use `gitw.FastForwardIn` in the worktree holding the branch to keep its index current. Skip branches held by multiple worktrees or worktrees where `gitw.InProgress` is true. Require `gitw.IsClean` unless autostash is enabled for the current worktree. Warn and continue on skips. Print Git's merge output under the branch's "Updated" line.
-  - `worktree list -z` requires git 2.36+. Keep that requirement in the README and man page.
-  - When `prune()` switches the current branch, update `s.worktrees` too.
-- **Prune:**
-  - Deletion is opt-in. `gitw.IsApplied` treats every error as "keep" so uncertain cases never lose work.
-  - Use patch-ids only after `mergeResult` finds a real conflict; patch-ids ignore where a change lands.
-  - If `merge-tree --write-tree` is unavailable (git before 2.40 or a `merge` attribute in `$GIT_DIR/info/attributes`), keep the branch.
-  - Prevent user merge drivers from hiding conflicts: `mergeResult` uses an empty `--attr-source` and disables global and system attributes.
-  - For each new merge shape, add `main_test.go` coverage for both deletion and retention.
+- Use `internal/gitw` for non-test Git operations.
+- When adding a Git command or flag, check that it works with the minimum Git version in [README.md](README.md#installation).
+- Use its `executor` for stdin, extra environment, or stdout-only output.
+- Show the equivalent Git command above each call in `internal/gitw/gitw.go`, with flags, environment overrides, and argument placeholders.
+- Reproduce lock, hook, or autostash failures with plain Git first.
+- Preserve Git's recovery behavior.
+- Surface any Git output that git-sync hides.
+- Keep `git-sync` a thin wrapper around Git. Use Git's behavior as the default.
+- If a change would diverge from Git's behavior, ask the user before implementing it.
+- Keep `--no-tags --no-prune-tags` in [fetch](ARCHITECTURE.md#fetch).
+- Use `gitw.FastForwardIn` in the worktree for [checked-out branches](ARCHITECTURE.md#branch-updates-and-worktrees).
+- Preserve the [worktree skip conditions and merge output](ARCHITECTURE.md#branch-updates-and-worktrees).
+- Require `--prune` for [branch deletion](ARCHITECTURE.md#pruning).
+- Preserve the [branch retention safeguards](ARCHITECTURE.md#pruning).
+- Preserve the [attribute isolation](ARCHITECTURE.md#pruning) in `mergeResult`.
+- Update `s.worktrees` after a [prune branch switch](ARCHITECTURE.md#pruning).
 
 ## Testing
 
-- `main_test.go` exercises `sync()` against real repositories with `gitw` unmocked. Use `internal/gittest` to create a bare remote and `local`/`peer` clones, drive changes through `peer`, and run sync from `local`.
-- Assert actual ref state. The test repos isolate host git config with `HOME`, `XDG_CONFIG_HOME`, and `GIT_CONFIG_NOSYSTEM`.
-- `gittest.Repo.Commit` uses each message as a filename; keep messages unique and path-safe. Pass `prune=true` to `runSync` in tests that expect deletion.
+- Test what `git-sync` controls, such as which flags it passes and how it reports Git's result. For example, test that `git-sync` preserves Git's autostash conflict output and recovery path.
+- Use `newRepos(t)` with `internal/gittest` for a bare remote and `local` and `peer` clones isolated from host Git configuration.
+- Do not mock `gitw`.
+- Drive changes through `peer`.
+- Run sync from `local`.
+- Assert actual ref state.
+- For each new merge shape, add `main_test.go` coverage for both deletion and retention.
+- Use unique, path-safe messages because `gittest.Repo.Commit` uses each message as a filename.
+- Pass `withPrune` to `runSync` in tests that expect deletion.

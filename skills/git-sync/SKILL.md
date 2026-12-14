@@ -1,66 +1,40 @@
 ---
 name: git-sync
-description: Sync local branches with `git sync` when the user asks to update, refresh, or pull all branches in a repository. Use `--prune` only on an explicit request to prune or delete merged branches.
+description: Use when the user asks to sync, update, refresh, or pull all local branches, or to prune merged local branches.
 ---
 
 # git-sync
 
-`git sync` fetches and fast-forwards eligible local branches.
+## Run sync
 
-## Rules
+1. Use `--prune` only if the user explicitly asks to prune or delete merged branches.
+2. Run `git sync` with the selected flags in the target repository. From another directory, use `git -C <dir> sync`.
+3. Report updated and deleted branches, actionable warnings, and any error that stops sync.
 
-1. Run `git sync` in the target repository or use `git -C <dir> sync`.
-2. Use `--prune` only if the user explicitly asks to prune or delete merged branches. See Pruning.
-3. Report updated and deleted branches, actionable warnings, and any error that stopped the run.
+Sync writes warnings to stdout and errors to stderr. Exit status 0 can include warnings.
+If sync exits 1, report any changes it already made. The first error stops the run.
 
-## Recipes
+## Handle warnings and errors
 
-```sh
-git sync
-git sync --autostash  # stash and reapply tracked changes in the current worktree
-git sync --prune      # also delete merged branches whose upstream is gone
-```
-
-Each changed branch prints its previous commit. Warnings go to stdout. Output includes ANSI color codes.
-
-## Gotchas
-
-- Sync fetches from the remote with a `<remote>/HEAD` ref, usually `origin`.
-  If the ref is missing, set it with `git remote set-head origin -a`. Tags
-  are neither fetched nor pruned.
-- If a branch has no remote configured or uses a different remote, sync
-  looks for the same branch name on the selected remote.
-- Sync warns and skips branches with unpushed commits or diverged history.
-- Sync fast-forwards a checked-out branch in its own worktree. It warns and
-  skips branches held by multiple worktrees, branches with a Git operation
-  underway, and failed fast-forwards. Tracked changes block updates unless
-  autostash is enabled for the current worktree. Git blocks overwrites of
-  non-ignored untracked files but can overwrite ignored files silently.
-- Errors print `error: ...` to stderr and stop the run with exit status 1. Later branches in
-  ASCII order may remain unsynced. Git 2.36 or newer is required to list worktrees.
-- Use `git pull` to update a single branch.
+- If sync reports `could not find a remote`, report that the repository needs a `<remote>/HEAD` ref. For `origin`, suggest `git remote set-head origin -a`.
+- If sync skips a branch with unpushed commits or diverged history, report the branch and the reason.
+- If a worktree blocks an update, report the branch, worktree, and reason from the warning.
+- Git can overwrite ignored untracked files during a fast-forward. Git blocks overwrites of other untracked files.
 
 ## Autostash
 
-The last of `--autostash` and `--no-autostash` wins. Without either flag, sync
-uses `merge.autoStash` (default off). An invalid value is an error. Staged
-changes come back unstaged unless `stash.index` is true.
+Use `--autostash` to save and reapply tracked changes in the current worktree.
+Use `--no-autostash` to disable it. Without either flag, sync uses `merge.autoStash`, which defaults to off.
 
-Sync prints Git's autostash messages under the branch's "Updated" line. After
-a conflict, the branch stays updated and Git keeps the `autostash` entry. With
-`stash.index` enabled, the changes may exist only in the stash. On conflict,
-use `git stash list` to identify the entry. Report the entry, branch, and
-worktree.
+If Git reports an autostash conflict, the branch stays updated and Git keeps the stash entry.
+Run `git stash list` in the target repository to identify the entry.
+Report the entry, branch, and worktree.
 
 ## Pruning
 
-Pruning force-deletes branches whose upstream is gone and whose changes are
-already in the default branch, including rebase and squash merges. If sync
-cannot verify the changes, it warns and keeps the branch. There is no dry run.
+`--prune` force-deletes branches whose upstream is gone and whose changes are already in the remote default branch.
+Deletion takes effect immediately. There is no dry run.
+To restore a branch, use `git branch <name> <sha>` with the `was <sha>` from the deletion output.
 
-- Before pruning the current branch, sync switches to the default branch. If
-  the switch fails, sync stops with an error. Branches checked out in another
-  worktree are kept.
-- Restore a branch with `git branch <name> <sha>` using the `was <sha>` from the output.
-
-Use `git sync -h` for usage or `git sync --help` for the man page.
+For command behavior and recovery details, read `git sync --help`.
+For the supported flags, run `git sync -h`.

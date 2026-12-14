@@ -23,7 +23,7 @@ var Version = "dev"
 
 const usage = `Usage: git-sync [options]
 
-Update all local branches from their remotes.
+Update eligible local branches from one remote.
 
 Options:
       --[no-]autostash  Temporarily stash tracked changes in the current worktree

@@ -66,7 +66,7 @@ func (r *Range) IsAncestor() bool {
 // IsApplied reports whether branch was rebased or squash merged into upstream.
 //
 // It errs towards false: a branch with no net change, or whose work can't be
-// matched to upstream, is kept. It requires git >= 2.40.
+// matched to upstream, is kept.
 func IsApplied(branch, upstream string) bool {
 	// git merge-base <upstream> <branch>
 	base, err := git.Raw("merge-base", func(g *types.Cmd) {
@@ -155,7 +155,7 @@ func mergeResult(branch, upstream string) mergeOutcome {
 		return mergeConflict
 	}
 	if err != nil {
-		return mergeUnavailable // such as git older than 2.40
+		return mergeUnavailable
 	}
 	// git rev-parse --quiet '<upstream>^{tree}'
 	tree, err := git.RevParse(revparse.Quiet, revparse.Args(upstream+"^{tree}"))
@@ -332,9 +332,10 @@ func IsGitDir() bool {
 	return err == nil
 }
 
-// Fetch fetches and prunes remote without touching tags.
+// Fetch fetches from remote and prunes stale refs according to its fetch refspecs.
 //
-// Tags are skipped because a force-moved tag makes fetch.pruneTags hard-fail.
+// It disables automatic tag fetching and the tag mapping added by pruneTags
+// to avoid failures when a remote tag moves. Explicit fetch refspecs still apply.
 func Fetch(remote string) error {
 	noPruneTags := func(g *types.Cmd) { g.AddOptions("--no-prune-tags") }
 	// git fetch --prune --progress --no-tags --no-prune-tags <remote>
