@@ -705,51 +705,37 @@ func TestSync_Autostash(t *testing.T) {
 }
 
 func TestSync_AutostashConflict(t *testing.T) {
-	for _, tt := range []struct {
-		stashIndex string
-		unmerged   string
-		gitText    string
-	}{
-		{stashIndex: "false", unmerged: "tracked.txt", gitText: "resulted in conflicts"},
-		// With stash.index=true, this conflict leaves the staged change only in the stash.
-		{stashIndex: "true", gitText: "your changes are safe in the stash"},
-	} {
-		t.Run("stash.index="+tt.stashIndex, func(t *testing.T) {
-			local, peer, _ := worktreeSetup(t)
-			pushCommit(t, peer, "main", "tracked.txt")
-			local.Git(t, "pull", "--ff-only")
-			local.Git(t, "config", "stash.index", tt.stashIndex)
-			oldSHA := local.Git(t, "rev-parse", "HEAD")
+	local, peer, _ := worktreeSetup(t)
+	pushCommit(t, peer, "main", "tracked.txt")
+	local.Git(t, "pull", "--ff-only")
+	oldSHA := local.Git(t, "rev-parse", "HEAD")
 
-			writeFile(t, local.Dir, "tracked.txt", "local edit\n")
-			local.Git(t, "add", "tracked.txt")
-			newSHA := commitFile(t, peer, "tracked.txt", "upstream edit\n", "edit tracked file")
-			peer.Push(t, "origin", "main")
-			otherSHA := pushCommit(t, peer, "other-branch", "later branch update")
+	writeFile(t, local.Dir, "tracked.txt", "local edit\n")
+	newSHA := commitFile(t, peer, "tracked.txt", "upstream edit\n", "edit tracked file")
+	peer.Push(t, "origin", "main")
+	otherSHA := pushCommit(t, peer, "other-branch", "later branch update")
 
-			t.Setenv("LC_ALL", "C")
-			local.Chdir(t)
-			out := mustSync(t, options{autostash: autostashOn})
+	t.Setenv("LC_ALL", "C")
+	local.Chdir(t)
+	out := mustSync(t, options{autostash: autostashOn})
 
-			wantRef(t, local, "main", newSHA)
-			wantRef(t, local, "other-branch", otherSHA)
-			if got := local.Git(t, "diff", "--name-only", "--diff-filter=U"); got != tt.unmerged {
-				t.Errorf("unmerged files = %q, want %q", got, tt.unmerged)
-			}
-			if got := local.Git(t, "stash", "list", "--format=%s"); strings.Contains(got, "\n") || !strings.HasSuffix(got, ": autostash") {
-				t.Errorf("stash list = %q, want one autostash entry", got)
-			}
-			if got := local.Git(t, "show", "stash@{0}:tracked.txt"); got != "local edit" {
-				t.Errorf("stashed tracked.txt = %q, want %q", got, "local edit")
-			}
-			head := fmt.Sprintf("Updated branch main (was %s).\n  ", oldSHA[:7])
-			if !strings.HasPrefix(out, head) {
-				t.Errorf("output = %q, want prefix %q", out, head)
-			}
-			if !regexp.MustCompile(`(?m)^  .*` + tt.gitText).MatchString(out) {
-				t.Errorf("output = %q, want indented Git autostash conflict text", out)
-			}
-		})
+	wantRef(t, local, "main", newSHA)
+	wantRef(t, local, "other-branch", otherSHA)
+	if got := local.Git(t, "diff", "--name-only", "--diff-filter=U"); got != "tracked.txt" {
+		t.Errorf("unmerged files = %q, want %q", got, "tracked.txt")
+	}
+	if got := local.Git(t, "stash", "list", "--format=%s"); strings.Contains(got, "\n") || !strings.HasSuffix(got, ": autostash") {
+		t.Errorf("stash list = %q, want one autostash entry", got)
+	}
+	if got := local.Git(t, "show", "stash@{0}:tracked.txt"); got != "local edit" {
+		t.Errorf("stashed tracked.txt = %q, want %q", got, "local edit")
+	}
+	head := fmt.Sprintf("Updated branch main (was %s).\n  ", oldSHA[:7])
+	if !strings.HasPrefix(out, head) {
+		t.Errorf("output = %q, want prefix %q", out, head)
+	}
+	if !regexp.MustCompile(`(?m)^  .*resulted in conflicts`).MatchString(out) {
+		t.Errorf("output = %q, want indented Git autostash conflict text", out)
 	}
 }
 

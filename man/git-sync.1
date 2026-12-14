@@ -1,6 +1,6 @@
 .TH GIT-SYNC 1 "2026-11-23" "git-sync" "User Commands"
 .SH NAME
-git-sync \- update all local branches from their remotes
+git-sync \- update eligible local branches from one remote
 .SH SYNOPSIS
 .B git-sync
 .RI [ options ]
@@ -14,15 +14,14 @@ then fast-forwards branches behind their upstream. If a branch has no
 remote configured or uses a different remote, sync looks for the same
 branch name on the selected remote.
 .PP
-Remote-tracking refs that no longer exist on the remote are pruned. Tags are
-neither fetched nor pruned. Without a
+Remote-tracking refs that no longer exist on the remote are pruned.
+By default, Git skips tags unless a fetch mapping includes them.
+Without a
 .I <remote>/HEAD
 ref it fails with
 .BR "could not find a remote" ;
 create one with
 .BR "git remote set-head origin \-a" .
-.PP
-Requires git 2.36 or newer.
 .SH BRANCHES
 .TP
 .B Behind its upstream
@@ -51,16 +50,12 @@ Git can overwrite ignored untracked files without warning.
 A branch checked out in several worktrees is always left alone with a warning.
 .SH AUTOSTASH
 Autostash saves and reapplies tracked changes around a fast-forward in the
-current worktree. Staged changes come back unstaged unless
-.B stash.index
-is true.
+current worktree.
 .PP
 Sync prints Git's autostash messages under the branch's "Updated" line. After
 a conflict, the branch stays updated and Git keeps the
 .B autostash
-entry. Conflicts usually appear in the worktree. With
-.B stash.index
-enabled, the changes may exist only in the stash.
+entry.
 .SH OUTPUT
 Each change shows the branch's previous commit. Output includes ANSI colour
 codes. Warnings go to standard output.
