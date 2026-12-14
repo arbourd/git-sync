@@ -20,6 +20,7 @@ If sync exits 1, report any changes it already made. The first error stops the r
 - If sync reports `multiple remotes are tracked by their default branches`, report the matching remotes and their local branches.
 - If sync warns `could not fetch <remote>`, report the fetch error and list the local branches that track that remote.
 - If sync skips a branch with unpushed commits or diverged history, report the branch and the reason.
+- If sync warns that a pushed branch `seems to contain unpushed commits`, compare its tracked branch with its push target. If it tracks `upstream/main` and the matching branch exists on `origin`, suggest `git branch --set-upstream-to=origin/<branch> <branch>`.
 - If a worktree blocks an update, report the branch, worktree, and reason from the warning.
 - Git can overwrite ignored untracked files during a fast-forward. Git blocks overwrites of other untracked files.
 

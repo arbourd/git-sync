@@ -61,6 +61,25 @@ If sync cannot determine that the changes are present, it warns and keeps the br
 Restore a deleted branch with `git branch <name> <sha>`.
 Use the `was <sha>` from the output.
 
+### Forks
+
+After you push a branch to your fork, `git sync` can still warn that it `seems to contain unpushed commits`.
+If the branch tracks `upstream/main`, sync compares it with the original project's `main`.
+
+To track the branch you pushed to your fork (`origin`), run this from your local branch:
+
+```sh
+git branch --set-upstream-to=origin/<branch>
+```
+
+With the default `simple` push mode, these repository-local settings make new branches track `origin` on their first `git push`.
+
+```sh
+git config remote.pushDefault origin
+git config branch.autoSetupMerge simple
+git config push.autoSetupRemote true
+```
+
 ## Development
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the code layout and sync flow.
