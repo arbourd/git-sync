@@ -1,106 +1,124 @@
-.TH GIT-SYNC 1 "2026-11-23" "git-sync" "User Commands"
+.TH GIT-SYNC 1 "2026-12-14" "git-sync" "User Commands"
 .SH NAME
 git-sync \- update eligible local branches across multiple remotes
 .SH SYNOPSIS
-.B git-sync
-.RI [ options ]
+.B git\-sync
+.RI [ <options> ]
 .SH DESCRIPTION
-.B git-sync
+.B git\-sync
 fetches the main remote and each remote that a local branch tracks.
-It fast-forwards eligible branches.
+It fast-forwards branches that are behind their upstream.
+Requires Git 2.43 or newer.
 .PP
-Sync picks the remote tracked by the local counterpart of its
-.I <remote>/HEAD
-ref. If none match, sync uses the only remote with a resolvable HEAD ref.
-Sync needs a unique match.
-Branches without a configured remote match by name on the main remote.
+The main remote is the remote whose default branch has a same-named local
+branch that tracks it. git\-sync reads each remote's default branch from
+.IR <remote>/HEAD .
+If no local branch matches, git\-sync uses the only remote with a resolvable
+HEAD ref.
+git\-sync stops if these rules do not give one remote.
 .PP
-Fetches prune stale refs and skip tags unless a fetch mapping includes them.
-If the main fetch fails, sync stops.
-For other remotes, sync warns and skips their branches.
-.SH BRANCHES
-.TP
-.B Behind its upstream
-Fast-forwarded.
-.TP
-.B Unpushed or diverged
-Left alone with a warning. A diverged branch stays stale until it is rebased or
-merged by hand.
-.TP
-.B Upstream deleted
-Kept with a warning by default. See
+Each fetch removes stale remote-tracking refs.
+git\-sync disables automatic tag fetching and pruning.
+Explicit fetch mappings can still fetch or prune tags.
+If the main fetch fails, git\-sync stops.
+If another fetch fails, git\-sync warns and skips branches that track that
+remote.
+.PP
+A branch without a configured remote uses the same branch name on the main
+remote.
+If there is no match or the tips are identical, git\-sync leaves the branch
+alone.
+If the local branch has unpushed commits or has diverged, git\-sync warns and
+keeps it.
+If a tracked upstream is gone, git\-sync warns and keeps the local branch
+unless you use
 .BR \-\-prune .
-.TP
-.B Identical, or no matching remote branch
-Untouched.
-.SH WORKTREES
-Sync fast-forwards a checked-out branch in its own worktree. It warns and
-skips the branch if a rebase, bisect, merge, cherry-pick or revert is underway,
-or if the fast-forward fails. Tracked changes block updates unless autostash
-is enabled for the current worktree.
 .PP
-Git blocks a fast-forward that would overwrite a non-ignored untracked file.
+git\-sync fast-forwards a checked-out branch in its own worktree.
+git\-sync warns and skips a branch held by several worktrees.
+git\-sync warns and skips a branch if a Git operation is in progress,
+tracked changes block the update, or the fast-forward fails.
+Autostash lets git\-sync update the current worktree with tracked changes.
+Git blocks an update if it overwrites a non-ignored untracked file.
 Git can overwrite ignored untracked files without warning.
 .PP
-A branch checked out in several worktrees is always left alone with a warning.
-.SH AUTOSTASH
-Autostash saves and reapplies tracked changes around a fast-forward in the
-current worktree.
-.PP
-Sync prints Git's autostash messages under the branch's "Updated" line. After
-a conflict, the branch stays updated and Git keeps the
-.B autostash
-entry.
-.SH OUTPUT
-Each change shows the branch's previous commit. Output includes ANSI colour
-codes. Warnings go to standard output.
+Updates and deletions show the previous commit. Warnings go to standard
+output. Output includes ANSI color codes and Git's fast-forward messages.
 .SH OPTIONS
-.TP
 .B \-\-autostash
-Enable autostash for the current worktree.
-.TP
-.B \-\-no-autostash
-Disable autostash.
+.RS 4
+Save tracked changes before a fast-forward in the current worktree.
+Git reapplies the changes afterward.
+If the changes conflict, the branch stays updated and Git keeps the stash
+entry.
+.RE
 .PP
-The last autostash flag wins. Without either flag, sync uses
-.B merge.autoStash
-(default off). An invalid value is an error.
-.TP
+.B \-\-no\-autostash
+.RS 4
+Disable autostash. The last autostash flag wins.
+.RE
+.PP
 .B \-\-prune
-Delete branches whose upstream is gone and whose changes are in the main
+.RS 4
+Delete a branch if its upstream is gone and its changes are in the main
 remote's default branch.
-Supports merge commits, fast-forwards, rebases, and squash merges.
-Warns and keeps branches it cannot verify.
-.IP
-Sync keeps branches checked out in other worktrees.
-To prune the current branch, sync first switches to the local default branch.
-If the switch fails, sync stops.
-.TP
+git\-sync can detect merges, fast-forwards, rebases, and squash merges.
+If git\-sync cannot establish that the changes are present,
+it warns and keeps the branch.
+.PP
+git\-sync force-deletes eligible branches immediately. There is no dry run.
+To restore a deleted branch, use
+.B git branch
+.I <name> <sha>
+with the
+.B was
+commit from the output.
+.PP
+git\-sync keeps branches checked out in other worktrees.
+To prune the current branch, git\-sync first switches to the local default
+branch.
+If another worktree holds the default branch, git\-sync keeps the current
+branch.
+If the switch fails, git\-sync stops.
+.RE
+.PP
 .BR \-h ", " \-\-help
+.RS 4
 Print usage information and exit. Git intercepts
 .B git sync \-\-help
 to show this page, so use
 .B \-h
 for the usage text.
-.TP
+.RE
+.PP
 .BR \-v ", " \-\-version
+.RS 4
 Print the version and exit.
-.TP
+.RE
+.PP
 .B \-\-
-End of options. Any other argument is an error.
+.RS 4
+End option parsing. Any argument after \fB\-\-\fR is an error.
+.RE
+.SH CONFIGURATION
+.B merge.autoStash
+.RS 4
+git\-sync uses this value when neither autostash flag is present.
+The default is off. An invalid value is an error.
+.RE
 .SH EXIT STATUS
-Exits 0 on success, including with warnings. Any error exits 1 and prints a line
-beginning
+Exits 0 on success, including \fB\-h\fR and \fB\-v\fR.
+Any error exits 1 and prints a line beginning
 .B error:
-to standard error. The first error for a branch stops the run, so branches after
-it, in ASCII order, are not synced.
+to standard error.
+Warnings alone do not change the exit status.
+A fatal branch error stops the run. Later branches in ref-name order stay
+unchanged.
 .SH EXAMPLES
 .EX
 $ git sync
-Updated branch main (was 8915328).
-warning: 'feature\-123' was deleted on origin
+$ git sync \-\-autostash
 $ git sync \-\-prune
-Deleted branch feature\-123 (was 7c24329).
 $ git \-C ~/src/my\-repo sync
 .EE
 .SH SEE ALSO
