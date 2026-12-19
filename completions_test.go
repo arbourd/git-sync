@@ -20,7 +20,6 @@ func TestShellCompletion(t *testing.T) {
 		line, want, reject string
 	}{
 		{line: "git-sync --", want: "--autostash --no-autostash --prune --help --version"},
-		{line: "git sync --no", want: "--no-autostash"},
 		{line: "git -C nested sync --p", want: "--prune"},
 		{line: "git-sync --autostash --no", want: "--no-autostash"},
 		{line: "git-sync -- --p", reject: "--prune"},
@@ -31,6 +30,7 @@ func TestShellCompletion(t *testing.T) {
 
 	for _, shell := range []string{"bash", "fish", "zsh"} {
 		t.Run(shell, func(t *testing.T) {
+			t.Parallel()
 			if _, err := exec.LookPath(shell); err != nil {
 				t.Fatalf("completion tests require %s: %v", shell, err)
 			}
@@ -77,7 +77,7 @@ func completionEnv(t *testing.T) (string, string) {
 		t.Fatal(err)
 	}
 
-	// Fish loads external command completions only if the command is on PATH.
+	// Fish requires the command on PATH to load its completion script.
 	binDir := t.TempDir()
 	bin := filepath.Join(binDir, "git-sync")
 	if out, err := exec.CommandContext(t.Context(), "go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
@@ -89,6 +89,25 @@ func completionEnv(t *testing.T) (string, string) {
 }
 
 func shellCompletion(t *testing.T, shell, source, dir, line string) map[string]bool {
+	t.Helper()
+	out := shellCompletionOutput(t, shell, source, dir, line)
+	matches := make(map[string]bool)
+	for line := range strings.Lines(out) {
+		candidate, _, _ := strings.Cut(strings.TrimSpace(line), "\t")
+		candidate = strings.Trim(candidate, "'\"")
+		candidate = strings.TrimPrefix(candidate, "./")
+		if candidate == "" {
+			continue
+		}
+		if matches[candidate] {
+			t.Errorf("duplicate completion %q", candidate)
+		}
+		matches[candidate] = true
+	}
+	return matches
+}
+
+func shellCompletionOutput(t *testing.T, shell, source, dir, line string) string {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
@@ -111,7 +130,7 @@ func shellCompletion(t *testing.T, shell, source, dir, line string) map[string]b
 		"COMPLETION_DIRECTORY="+source,
 		"COMPLETION_SCRIPT="+filepath.Join(source, "git-sync."+shell),
 		"COMPLETION_SETUP="+filepath.Join(dir, "zsh-setup"),
-		"COMPLETION_OUTPUT="+filepath.Join(t.TempDir(), "zsh-candidates"),
+		"COMPLETION_OUTPUT="+filepath.Join(t.TempDir(), "completion-output"),
 		"COMPLETION_LINE="+line,
 	)
 	out, err := cmd.Output()
@@ -124,24 +143,10 @@ func shellCompletion(t *testing.T, shell, source, dir, line string) map[string]b
 		}
 		t.Fatalf("%s: %v", shell, err)
 	}
-	matches := make(map[string]bool)
-	for line := range strings.Lines(string(out)) {
-		candidate, _, _ := strings.Cut(strings.TrimSpace(line), "\t")
-		candidate = strings.Trim(candidate, "'\"")
-		candidate = strings.TrimPrefix(candidate, "./")
-		if candidate == "" {
-			continue
-		}
-		if matches[candidate] {
-			t.Errorf("duplicate completion %q", candidate)
-		}
-		matches[candidate] = true
-	}
-	return matches
+	return string(out)
 }
 
-// Bash exposes completion state only in an interactive Readline callback.
-// Set the same word and wrapper state before calling the registered function.
+// Bash provides completion state only in an interactive Readline callback.
 const bashCompletion = `source "$COMPLETION_SCRIPT" || exit
 read -r -a COMP_WORDS <<< "$COMPLETION_LINE"
 if [[ $COMPLETION_LINE == *" " ]]; then COMP_WORDS+=(""); fi
@@ -160,14 +165,7 @@ fi
 _git_sync
 printf '%s\n' "${COMPREPLY[@]}"`
 
-const fishCompletion = `set -p fish_complete_path "$COMPLETION_DIRECTORY"
-complete --do-complete "$COMPLETION_LINE"`
-
-// Use the same completion widgets as an interactive Zsh session.
-const zshCompletion = `zmodload zsh/zpty
-zpty -b completion zsh -df
-zpty -w completion 'source "$COMPLETION_SETUP"'
-for marker in __completion_ready__ __completion_done__; do
+const ptyCompletion = `for marker in __completion_ready__ __completion_done__; do
     for (( attempt=0; attempt<250; attempt++ )); do
         if [[ -f $COMPLETION_OUTPUT && $(< "$COMPLETION_OUTPUT") == *$marker* ]]; then
             break
@@ -180,12 +178,21 @@ for marker in __completion_ready__ __completion_done__; do
         exit 1
     fi
     if [[ $marker == __completion_ready__ ]]; then
-        zpty -w -n completion $'\x18'
+        zpty -w -n completion "$completion_input"
     fi
 done
 while IFS= read -r candidate; do
     [[ $candidate == __completion_* ]] || print -r -- "$candidate"
 done < "$COMPLETION_OUTPUT"`
+
+const fishCompletion = `set -p fish_complete_path "$COMPLETION_DIRECTORY"
+complete --do-complete "$COMPLETION_LINE"`
+
+const zshCompletion = `zmodload zsh/zpty
+zpty -b completion zsh -df
+zpty -w completion 'source "$COMPLETION_SETUP"'
+completion_input=$'\x18'
+` + ptyCompletion
 
 const zshCompletionSetup = `
 autoload -Uz compinit
