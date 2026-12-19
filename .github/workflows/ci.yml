@@ -29,6 +29,12 @@ jobs:
           go-version-file: go.mod
       - run: go mod download
 
+      - name: Install Bash
+        if: runner.os == 'macOS'
+        run: |
+          brew install bash
+          echo "$(brew --prefix bash)/bin" >> "$GITHUB_PATH"
+
       - name: Install Zsh
         if: runner.os == 'Linux'
         run: |

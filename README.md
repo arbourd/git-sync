@@ -22,12 +22,9 @@ go install github.com/arbourd/git-sync@latest
 
 The [release archives](https://github.com/arbourd/git-sync/releases) include completion scripts in `completions/`.
 
-- Bash: Source `completions/git-sync.bash` from `~/.bashrc`. Load Git's Bash completion first if you use `git sync`.
+- Bash (4+): Source `completions/git-sync.bash` from `~/.bashrc`. Load Git's Bash completion first if you use `git sync`.
 - Zsh: Source `completions/git-sync.zsh` from `~/.zshrc` after `compinit`.
 - Fish: Copy `completions/git-sync.fish` to `~/.config/fish/completions/`.
-- PowerShell: Dot-source `completions/git-sync.ps1` from your profile. Load any other Git completer first.
-
-With Bash 3.2, Git can fall back to filenames when `git sync` has no candidates. Use `git-sync` to avoid that fallback.
 
 ## Usage
 

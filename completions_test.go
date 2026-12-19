@@ -13,36 +13,35 @@ import (
 )
 
 func TestShellCompletion(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell completions are not supported on Windows")
+	}
 	cases := []struct {
-		line, want, reject, skip, only string
+		line, want, reject string
 	}{
 		{line: "git-sync --", want: "--autostash --no-autostash --prune --help --version"},
 		{line: "git sync --no", want: "--no-autostash"},
 		{line: "git -C nested sync --p", want: "--prune"},
 		{line: "git-sync --autostash --no", want: "--no-autostash"},
 		{line: "git-sync -- --p", reject: "--prune"},
-		{line: "git-sync --prune=completion-p", reject: "--prune --prune=completion-probe.txt completion-probe.txt", skip: "pwsh"},
-		{line: "git-sync completion-p", reject: "completion-probe.txt", skip: "pwsh"},
-		{line: "git-sync '--pr", want: "--prune", only: "pwsh"},
-		{line: "git sync \"--pr", want: "--prune", only: "pwsh"},
-		{line: "git checkout existing", want: "existing-git-completion", only: "pwsh"},
-		{line: "git.exe checkout existing", want: "existing-git-exe-completion", only: "pwsh"},
+		{line: "git-sync --prune=completion-p", reject: "--prune --prune=completion-probe.txt completion-probe.txt"},
+		{line: "git-sync completion-p", reject: "completion-probe.txt"},
 	}
 	source, dir := completionEnv(t)
 
-	shells := []string{"bash", "fish", "zsh", "pwsh"}
-	if runtime.GOOS == "windows" {
-		shells = []string{"pwsh"}
-	}
-	for _, shell := range shells {
+	for _, shell := range []string{"bash", "fish", "zsh"} {
 		t.Run(shell, func(t *testing.T) {
 			if _, err := exec.LookPath(shell); err != nil {
 				t.Fatalf("completion tests require %s: %v", shell, err)
 			}
-			for _, tc := range cases {
-				if shell == tc.skip || (tc.only != "" && shell != tc.only) {
-					continue
+			if shell == "bash" {
+				cmd := exec.CommandContext(t.Context(), shell, "--noprofile", "--norc", "-c", "(( BASH_VERSINFO[0] >= 4 ))")
+				cmd.Env = append(cmd.Environ(), "BASH_ENV=")
+				if err := cmd.Run(); err != nil {
+					t.Fatalf("completion tests require Bash 4 or later: %v", err)
 				}
+			}
+			for _, tc := range cases {
 				t.Run(tc.line, func(t *testing.T) {
 					got := shellCompletion(t, shell, source, dir, tc.line)
 					for want := range strings.FieldsSeq(tc.want) {
@@ -81,9 +80,6 @@ func completionEnv(t *testing.T) (string, string) {
 	// Fish loads external command completions only if the command is on PATH.
 	binDir := t.TempDir()
 	bin := filepath.Join(binDir, "git-sync")
-	if runtime.GOOS == "windows" {
-		bin += ".exe"
-	}
 	if out, err := exec.CommandContext(t.Context(), "go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
 		t.Fatalf("build git-sync: %v\n%s", err, out)
 	}
@@ -96,7 +92,6 @@ func shellCompletion(t *testing.T, shell, source, dir, line string) map[string]b
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	ext := shell
 	var args []string
 	switch shell {
 	case "bash":
@@ -105,9 +100,6 @@ func shellCompletion(t *testing.T, shell, source, dir, line string) map[string]b
 		args = []string{"--no-config", "-c", fishCompletion}
 	case "zsh":
 		args = []string{"-dfc", zshCompletion}
-	case "pwsh":
-		ext = "ps1"
-		args = []string{"-NoProfile", "-NonInteractive", "-Command", powerShellCompletion}
 	default:
 		t.Fatalf("unsupported shell %q", shell)
 	}
@@ -117,7 +109,7 @@ func shellCompletion(t *testing.T, shell, source, dir, line string) map[string]b
 		"HOME="+dir, "XDG_CONFIG_HOME="+dir, "XDG_CACHE_HOME="+dir, "XDG_DATA_HOME="+dir,
 		"ZDOTDIR="+dir, "BASH_ENV=", "TERM=dumb",
 		"COMPLETION_DIRECTORY="+source,
-		"COMPLETION_SCRIPT="+filepath.Join(source, "git-sync."+ext),
+		"COMPLETION_SCRIPT="+filepath.Join(source, "git-sync."+shell),
 		"COMPLETION_SETUP="+filepath.Join(dir, "zsh-setup"),
 		"COMPLETION_OUTPUT="+filepath.Join(t.TempDir(), "zsh-candidates"),
 		"COMPLETION_LINE="+line,
@@ -137,10 +129,13 @@ func shellCompletion(t *testing.T, shell, source, dir, line string) map[string]b
 		candidate, _, _ := strings.Cut(strings.TrimSpace(line), "\t")
 		candidate = strings.Trim(candidate, "'\"")
 		candidate = strings.TrimPrefix(candidate, "./")
-		candidate = strings.TrimPrefix(candidate, ".\\")
-		if candidate != "" {
-			matches[candidate] = true
+		if candidate == "" {
+			continue
 		}
+		if matches[candidate] {
+			t.Errorf("duplicate completion %q", candidate)
+		}
+		matches[candidate] = true
 	}
 	return matches
 }
@@ -180,7 +175,10 @@ for marker in __completion_ready__ __completion_done__; do
         while zpty -r completion ignored; do :; done
         sleep .02
     done
-    (( attempt<250 )) || exit 1
+    if (( attempt == 250 )); then
+        print -u2 -- "Timed out waiting for $marker"
+        exit 1
+    fi
     if [[ $marker == __completion_ready__ ]]; then
         zpty -w -n completion $'\x18'
     fi
@@ -217,11 +215,3 @@ zle -N completion_probe
 bindkey "^X" completion_probe
 print -r -- __completion_ready__ >> "$COMPLETION_OUTPUT"
 `
-
-const powerShellCompletion = `$ErrorActionPreference = 'Stop'
-Register-ArgumentCompleter -Native -CommandName git -ScriptBlock { 'existing-git-completion' }
-Register-ArgumentCompleter -Native -CommandName git.exe -ScriptBlock { 'existing-git-exe-completion' }
-. $env:COMPLETION_SCRIPT
-. $env:COMPLETION_SCRIPT
-$line = $env:COMPLETION_LINE
-(TabExpansion2 -inputScript $line -cursorColumn $line.Length).CompletionMatches | ForEach-Object { $_.CompletionText }`
